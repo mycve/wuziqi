@@ -1,0 +1,891 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use ethnum::U256;
+
+use crate::board::{Board, CELL_COUNT, Outcome, Player, Square, squares};
+use crate::value::{ValueModel, ValuePosition};
+
+mod sparse_policy;
+pub mod threats;
+mod vct;
+pub use sparse_policy::{POLICY_WEIGHTS, PolicyPatterns, SparsePolicy, VECTOR_POLICY_WEIGHTS};
+use threats::{Priorities, ThreatTable};
+pub use vct::{VctReview, VctWin, review_vct};
+
+const MATE: i32 = 1_000_000;
+const MATE_THRESHOLD: i32 = MATE - CELL_COUNT as i32;
+const INFINITY: i32 = MATE + 1;
+const VALUE_SCALE: f32 = 50.0;
+const VCF_NODE_LIMIT: u8 = 24;
+const VCF_MAX_FOURS: u8 = 3;
+const ROOT_PREVIEW_REPLIES: usize = 4;
+const ROOT_PREVIEW_LIMIT: Duration = Duration::from_millis(3);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SearchResult {
+    pub best_move: Square,
+    pub depth: u8,
+    pub score: Option<i32>,
+    pub nodes: u64,
+    pub vcf_nodes: u64,
+    pub vcf_time: Duration,
+    pub vcf_probes: u64,
+    pub vcf_repeats: u64,
+    pub vcf_cache_hits: u64,
+    pub root_preview_used: bool,
+    pub root_preview_time: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum Bound {
+    Exact,
+    Lower,
+    Upper,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    depth: u8,
+    score: i32,
+    bound: Bound,
+    best_move: Square,
+}
+
+struct Search {
+    started: Instant,
+    time_limit: Duration,
+    table: HashMap<[U256; 2], Entry>,
+    threats: ThreatTable,
+    nodes: u64,
+    vcf_nodes: u64,
+    profile_vcf: bool,
+    vcf_time: Duration,
+    vcf_probes: u64,
+    vcf_repeats: u64,
+    vcf_cache_hits: u64,
+    profiled_vcf: HashSet<[U256; 2]>,
+    tactical_cache: HashMap<[U256; 2], Option<i32>>,
+    root_preview: Option<[i32; CELL_COUNT]>,
+}
+
+struct TimedOut;
+
+pub enum SamplingProof {
+    NoLossProven,
+    ForcedLoss,
+    BudgetExhausted,
+}
+
+pub struct SamplingTactics {
+    search: Search,
+    player: Player,
+    remaining: u8,
+}
+
+impl SamplingTactics {
+    pub fn new(board: &Board, nodes: u8, time_limit: Duration) -> Self {
+        Self {
+            search: Search::new(board, time_limit, false),
+            player: board.to_move(),
+            remaining: nodes,
+        }
+    }
+
+    /// Test a legal candidate for an opponent win in at most two consecutive fours.
+    pub fn check(&mut self, square: Square) -> SamplingProof {
+        if self.search.started.elapsed() >= self.search.time_limit || self.remaining == 0 {
+            return SamplingProof::BudgetExhausted;
+        }
+        if self.search.threats.wins(self.player) & square.bit() != U256::ZERO {
+            return SamplingProof::NoLossProven;
+        }
+        self.search.threats.change(square, self.player, true);
+        let result = self
+            .search
+            .vcf_attack(self.player.opponent(), 2, &mut self.remaining);
+        self.search.threats.change(square, self.player, false);
+        if self.search.started.elapsed() >= self.search.time_limit {
+            return SamplingProof::BudgetExhausted;
+        }
+        match result {
+            Ok(Some(_)) => SamplingProof::ForcedLoss,
+            Ok(None) if self.remaining != 0 => SamplingProof::NoLossProven,
+            _ => SamplingProof::BudgetExhausted,
+        }
+    }
+}
+
+/// Return an immediate winning move, or the sole square that stops an immediate loss.
+pub fn root_tactical_move(board: &Board) -> Option<Square> {
+    if board.outcome().is_some() {
+        return None;
+    }
+    let player = board.to_move();
+    let threats = ThreatTable::new(board);
+    if let Some(winning) = squares(threats.wins(player)).next() {
+        return Some(winning);
+    }
+    let opposing = threats.wins(player.opponent());
+    if opposing.count_ones() == 1 {
+        squares(opposing).next()
+    } else {
+        None
+    }
+}
+
+/// Candidate order at a fresh root, before a principal variation is available.
+pub fn ordered_root_candidates(board: &Board) -> Vec<Square> {
+    if board.outcome().is_some() {
+        return Vec::new();
+    }
+    let threats = ThreatTable::new(board);
+    let wins = threats.wins(board.to_move());
+    if wins != U256::ZERO {
+        return squares(wins).collect();
+    }
+    threats.moves(board.to_move(), None)
+}
+
+/// Show the initial candidate order including the same preview used for play.
+pub fn preview_root_candidates(
+    board: &Board,
+    model: &ValueModel,
+    time_limit: Duration,
+) -> Vec<Square> {
+    let mut order = ordered_root_candidates(board);
+    let mut threats = ThreatTable::new(board);
+    let mut state = model.position_with_threats(board.clone(), &threats);
+    if let Some(scores) = probe_root(
+        &mut state,
+        &mut threats,
+        (time_limit / 20).min(ROOT_PREVIEW_LIMIT),
+    ) {
+        order.sort_by_key(|&square| -scores[square.row() * crate::board::SIZE + square.col()]);
+    }
+    order
+}
+
+/// Search a copy of the board using one incrementally maintained Value position.
+pub fn best_move_with_value(
+    board: &Board,
+    model: &ValueModel,
+    max_depth: u8,
+    time_limit: Duration,
+) -> Option<SearchResult> {
+    best_move_with_value_profiled(board, model, max_depth, time_limit, false)
+}
+
+/// Profile the leaf tactical phase when requested, including preparation and
+/// incomplete probes. Value evaluation and main-tree search are outside it.
+pub fn best_move_with_value_profiled(
+    board: &Board,
+    model: &ValueModel,
+    max_depth: u8,
+    time_limit: Duration,
+    profile_vcf: bool,
+) -> Option<SearchResult> {
+    search_value(board, model, max_depth, time_limit, profile_vcf, false)
+}
+
+/// Use a limited root-only lookahead to order the same legal moves.
+pub fn best_move_with_root_preview(
+    board: &Board,
+    model: &ValueModel,
+    max_depth: u8,
+    time_limit: Duration,
+    profile_vcf: bool,
+) -> Option<SearchResult> {
+    search_value(board, model, max_depth, time_limit, profile_vcf, true)
+}
+
+fn search_value(
+    board: &Board,
+    model: &ValueModel,
+    max_depth: u8,
+    time_limit: Duration,
+    profile_vcf: bool,
+    root_preview: bool,
+) -> Option<SearchResult> {
+    if board.outcome().is_some() {
+        return None;
+    }
+    let mut search = Search::new(board, time_limit, profile_vcf);
+    let mut state = model.position_with_threats(board.clone(), &search.threats);
+    let empty = state.board().empty();
+    let player = board.to_move();
+    let fallback = squares(search.threats.wins(player))
+        .next()
+        .or_else(|| search.threats.moves(player, None).first().copied())?;
+    let mut result = SearchResult {
+        best_move: fallback,
+        depth: 0,
+        score: None,
+        nodes: 0,
+        vcf_nodes: 0,
+        vcf_time: Duration::ZERO,
+        vcf_probes: 0,
+        vcf_repeats: 0,
+        vcf_cache_hits: 0,
+        root_preview_used: false,
+        root_preview_time: Duration::ZERO,
+    };
+    if root_preview && max_depth > 1 {
+        let preview_start = Instant::now();
+        search.root_preview = probe_root(
+            &mut state,
+            &mut search.threats,
+            (time_limit / 20).min(ROOT_PREVIEW_LIMIT),
+        );
+        result.root_preview_used = search.root_preview.is_some();
+        result.root_preview_time = preview_start.elapsed();
+    }
+    for depth in 1..=max_depth.min(empty.count_ones() as u8) {
+        let Ok((score, Some(square))) =
+            search.negamax(&mut state, depth, 0, -INFINITY, INFINITY, None)
+        else {
+            break;
+        };
+        result.best_move = square;
+        result.depth = depth;
+        result.score = Some(score);
+        if MATE - score.abs() <= i32::from(depth) {
+            break;
+        }
+    }
+    result.nodes = search.nodes;
+    result.vcf_nodes = search.vcf_nodes;
+    result.vcf_time = search.vcf_time;
+    result.vcf_probes = search.vcf_probes;
+    result.vcf_repeats = search.vcf_repeats;
+    result.vcf_cache_hits = search.vcf_cache_hits;
+    Some(result)
+}
+
+/// Evaluate each prefix of a game from Black's perspective. Use the same
+/// bounded tactical probes and Value scale as the Alpha-Beta leaves.
+pub fn black_score_history(model: &ValueModel, moves: &[u8]) -> Option<Vec<f32>> {
+    let board = Board::default();
+    let mut search = Search::new(&board, Duration::MAX, false);
+    let mut state = model.position_with_threats(board, &search.threats);
+    let mut scores = Vec::with_capacity(moves.len() + 1);
+    for cell in std::iter::once(None).chain(moves.iter().copied().map(Some)) {
+        if let Some(cell) = cell {
+            let cell = usize::from(cell);
+            let square = Square::new(cell / crate::board::SIZE, cell % crate::board::SIZE)?;
+            state.play_with_threats(square, &mut search.threats).ok()?;
+        }
+        let board = state.board();
+        let score = match board.outcome() {
+            Some(Outcome::Win(Player::Black)) => 1.0,
+            Some(Outcome::Win(Player::White)) => -1.0,
+            Some(Outcome::Draw) => 0.0,
+            None => {
+                let score = search.leaf(&state, 0).ok()? as f32 / VALUE_SCALE;
+                score.clamp(-1.0, 1.0)
+                    * if board.to_move() == Player::Black {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+            }
+        };
+        scores.push(score);
+    }
+    Some(scores)
+}
+
+fn probe_root(
+    state: &mut ValuePosition<'_>,
+    threats: &mut ThreatTable,
+    limit: Duration,
+) -> Option<[i32; CELL_COUNT]> {
+    let board = state.board();
+    let player = board.to_move();
+    let opponent = player.opponent();
+    if limit.is_zero()
+        || board.outcome().is_some()
+        || board.empty().count_ones() > CELL_COUNT as u32 - 3
+        || threats.wins(player) != U256::ZERO
+        || threats.wins(opponent) != U256::ZERO
+    {
+        return None;
+    }
+    let start = Instant::now();
+    let opponents = threats.moves(opponent, None);
+    let candidates: Vec<_> = board.legal_moves().collect();
+    let mut scores = [0; CELL_COUNT];
+    for square in candidates {
+        if start.elapsed() >= limit {
+            return None;
+        }
+        state
+            .play_with_threats(square, threats)
+            .expect("legal root preview move");
+        let score = preview_reply(state, threats, player, square, &opponents);
+        state
+            .undo_with_threats(threats)
+            .expect("restore root after preview");
+        scores[square.row() * crate::board::SIZE + square.col()] = score;
+    }
+    (start.elapsed() < limit).then_some(scores)
+}
+
+fn preview_reply(
+    state: &mut ValuePosition<'_>,
+    threats: &mut ThreatTable,
+    player: Player,
+    square: Square,
+    opponents: &[Square],
+) -> i32 {
+    if state.board().outcome() == Some(Outcome::Draw) {
+        return 0;
+    }
+    let opponent = player.opponent();
+    if threats.wins(opponent) != U256::ZERO {
+        return -MATE;
+    }
+    let own_wins = threats.wins(player);
+    if own_wins.count_ones() >= 2 || state.board().outcome() == Some(Outcome::Win(player)) {
+        return MATE;
+    }
+    let replies = squares(own_wins).chain(
+        opponents
+            .iter()
+            .copied()
+            .filter(|&reply| own_wins == U256::ZERO && reply != square),
+    );
+    let mut worst = MATE;
+    for reply in replies.take(ROOT_PREVIEW_REPLIES) {
+        state
+            .play_with_threats(reply, threats)
+            .expect("legal preview reply");
+        let score = if threats.wins(player) != U256::ZERO {
+            MATE
+        } else if threats.wins(opponent).count_ones() >= 2 {
+            -MATE
+        } else if state.board().outcome() == Some(Outcome::Draw) {
+            0
+        } else {
+            let wdl = state.evaluate();
+            ((wdl.win - wdl.loss) * 200.0).round() as i32
+                + 3 * threats.fours(player).count_ones() as i32
+                - 5 * threats.fours(opponent).count_ones() as i32
+        };
+        state
+            .undo_with_threats(threats)
+            .expect("restore preview reply");
+        worst = worst.min(score);
+    }
+    worst
+}
+
+impl Search {
+    fn new(board: &Board, time_limit: Duration, profile_vcf: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            time_limit,
+            table: HashMap::new(),
+            threats: ThreatTable::new(board),
+            nodes: 0,
+            vcf_nodes: 0,
+            profile_vcf,
+            vcf_time: Duration::ZERO,
+            vcf_probes: 0,
+            vcf_repeats: 0,
+            vcf_cache_hits: 0,
+            profiled_vcf: HashSet::new(),
+            tactical_cache: HashMap::new(),
+            root_preview: None,
+        }
+    }
+
+    fn vcf_step(&mut self, remaining: &mut u8) -> Result<bool, TimedOut> {
+        if self.started.elapsed() >= self.time_limit {
+            return Err(TimedOut);
+        }
+        if *remaining == 0 {
+            return Ok(false);
+        }
+        *remaining -= 1;
+        self.nodes += 1;
+        self.vcf_nodes += 1;
+        Ok(true)
+    }
+
+    /// The leaf tactical search changes only the shared threat table. Every
+    /// speculative move is reverted before propagating a result or timeout.
+    fn vcf_attack(
+        &mut self,
+        attacker: Player,
+        fours_left: u8,
+        remaining: &mut u8,
+    ) -> Result<Option<i32>, TimedOut> {
+        if self.threats.wins(attacker) != U256::ZERO {
+            return Ok(Some(1));
+        }
+        let defending_wins = self.threats.wins(attacker.opponent());
+        if fours_left == 0 || defending_wins.count_ones() >= 2 {
+            return Ok(None);
+        }
+        let mut candidates = self.threats.fours(attacker);
+        if defending_wins != U256::ZERO {
+            candidates &= defending_wins;
+        }
+        let mut shortest = None;
+        for square in squares(candidates) {
+            if !self.vcf_step(remaining)? {
+                break;
+            }
+            let wins = self.threats.wins_created_by(square, attacker);
+            if wins.count_ones() >= 2 {
+                return Ok(Some(3));
+            }
+            if fours_left == 1 || !self.vcf_step(remaining)? {
+                continue;
+            }
+            let block = squares(wins)
+                .next()
+                .expect("a four creates one winning point");
+            let defender = attacker.opponent();
+            self.threats.change(square, attacker, true);
+            self.threats.change(block, defender, true);
+            let result = self.vcf_attack(attacker, fours_left - 1, remaining);
+            self.threats.change(block, defender, false);
+            self.threats.change(square, attacker, false);
+            if let Some(tail) = result? {
+                let distance = tail + 2;
+                shortest = Some(shortest.map_or(distance, |best: i32| best.min(distance)));
+            }
+        }
+        Ok(shortest)
+    }
+
+    fn leaf(&mut self, state: &ValuePosition<'_>, ply: i32) -> Result<i32, TimedOut> {
+        let player = state.board().to_move();
+        if self.threats.wins(player) != U256::ZERO {
+            return Ok(MATE - ply - 1);
+        }
+        let opposing_wins = self.threats.wins(player.opponent());
+        if opposing_wins.count_ones() >= 2 {
+            return Ok(-MATE + ply + 2);
+        }
+        if opposing_wins != U256::ZERO || self.threats.fours(player) != U256::ZERO {
+            let key = state.board().key();
+            if self.profile_vcf {
+                self.vcf_probes += 1;
+                self.vcf_repeats += u64::from(!self.profiled_vcf.insert(key));
+            }
+            let started = self.profile_vcf.then(Instant::now);
+            let tactical = if let Some(&cached) = self.tactical_cache.get(&key) {
+                self.vcf_cache_hits += 1;
+                Ok(cached)
+            } else {
+                let mut remaining = VCF_NODE_LIMIT;
+                let result = self.leaf_tactics(player, opposing_wins, &mut remaining);
+                // A repeated probe uses the same node budget and move order.
+                // Reuse its bounded result, including an inconclusive probe,
+                // but leave wall-clock timeouts uncached.
+                if let Ok(outcome) = result.as_ref()
+                    && (outcome.is_some() || VCF_NODE_LIMIT - remaining >= 4)
+                {
+                    self.tactical_cache.insert(key, *outcome);
+                }
+                result
+            };
+            if let Some(started) = started {
+                self.vcf_time += started.elapsed();
+            }
+            if let Some(score) = tactical? {
+                // Cache scores relative to this position, not to the root ply.
+                return Ok(score - score.signum() * ply);
+            }
+        }
+        let wdl = state.evaluate();
+        Ok((VALUE_SCALE * (wdl.win - wdl.loss)).round_ties_even() as i32)
+    }
+
+    fn leaf_tactics(
+        &mut self,
+        player: Player,
+        mandatory_block: U256,
+        remaining: &mut u8,
+    ) -> Result<Option<i32>, TimedOut> {
+        if let Some(distance) = self.vcf_attack(player, VCF_MAX_FOURS, remaining)? {
+            return Ok(Some(MATE - distance));
+        }
+        if let Some(block) = squares(mandatory_block).next()
+            && self.vcf_step(remaining)?
+        {
+            self.threats.change(block, player, true);
+            let result = self.vcf_attack(player.opponent(), VCF_MAX_FOURS, remaining);
+            self.threats.change(block, player, false);
+            if let Some(distance) = result? {
+                return Ok(Some(-MATE + 1 + distance));
+            }
+        }
+        Ok(None)
+    }
+
+    fn negamax(
+        &mut self,
+        state: &mut ValuePosition<'_>,
+        depth: u8,
+        ply: i32,
+        mut alpha: i32,
+        beta: i32,
+        parent_priority: Option<(&Priorities, Square)>,
+    ) -> Result<(i32, Option<Square>), TimedOut> {
+        if self.started.elapsed() >= self.time_limit {
+            return Err(TimedOut);
+        }
+        self.nodes += 1;
+        let board = state.board();
+        match board.outcome() {
+            Some(Outcome::Win(player)) => {
+                let score = MATE - ply;
+                return Ok((
+                    if player == board.to_move() {
+                        score
+                    } else {
+                        -score
+                    },
+                    None,
+                ));
+            }
+            Some(Outcome::Draw) => return Ok((0, None)),
+            None => {}
+        }
+
+        if depth == 0 {
+            // A position has the same ply in every iteration, so the table has no deeper result here.
+            return self.leaf(state, ply).map(|score| (score, None));
+        }
+        let key = board.key();
+        let previous = self.table.get(&key).copied();
+        if let Some(entry) = previous.filter(|entry| entry.depth >= depth) {
+            let usable = match entry.bound {
+                Bound::Exact => true,
+                Bound::Lower => entry.score >= beta,
+                Bound::Upper => entry.score <= alpha,
+            };
+            if usable {
+                return Ok((entry.score, Some(entry.best_move)));
+            }
+        }
+
+        let player = board.to_move();
+        if let Some(square) = squares(self.threats.wins(player)).next() {
+            return Ok((MATE - ply - 1, Some(square)));
+        }
+        let opposing_wins = self.threats.wins(player.opponent());
+        if opposing_wins.count_ones() >= 2 {
+            return Ok((-MATE + ply + 2, squares(opposing_wins).next()));
+        }
+        let original_alpha = alpha;
+        let current_priorities = (opposing_wins == U256::ZERO).then(|| match parent_priority {
+            Some((priorities, square)) => {
+                self.threats
+                    .priorities_from_parent(priorities, square, player.opponent())
+            }
+            None => self.threats.priorities(),
+        });
+        let previous_move = previous.map(|entry| entry.best_move);
+        let mut moves = match &current_priorities {
+            Some(priorities) => self
+                .threats
+                .moves_from_priorities(previous_move, priorities),
+            None => self.threats.moves(player, previous_move),
+        };
+        if ply == 0
+            && (self.root_preview.is_some() || (depth > 1 && !self.tactical_cache.is_empty()))
+        {
+            moves.sort_by_key(|square| {
+                let mut child = key;
+                child[player as usize] |= square.bit();
+                let lost = self
+                    .tactical_cache
+                    .get(&child)
+                    .is_some_and(|result| result.is_some_and(|score| score > 0));
+                let preview = self.root_preview.as_ref().map_or(0, |scores| {
+                    scores[square.row() * crate::board::SIZE + square.col()]
+                });
+                (
+                    lost,
+                    previous.is_none_or(|entry| entry.best_move != *square),
+                    -preview,
+                )
+            });
+        }
+        let mut best_score = -INFINITY;
+        let mut best_move = moves[0];
+        let full_depth_moves = if opposing_wins != U256::ZERO {
+            moves.len()
+        } else if beta - alpha == 1 && depth >= 2 {
+            4
+        } else if ply == 0 && depth >= 4 {
+            16
+        } else if ply != 0 && depth >= 3 {
+            8
+        } else {
+            moves.len()
+        };
+        let quiet_limit = if opposing_wins != U256::ZERO {
+            moves.len()
+        } else if ply == 0 {
+            if depth >= 3 { 24 } else { moves.len() }
+        } else if beta - alpha == 1 {
+            6
+        } else {
+            12
+        };
+        let tactical_moves = if full_depth_moves.min(quiet_limit) < moves.len() {
+            self.threats.fours(player) | self.threats.fours(player.opponent())
+        } else {
+            U256::ZERO
+        };
+        for (index, square) in moves.into_iter().enumerate() {
+            let tactical = tactical_moves & square.bit() != U256::ZERO;
+            // Keep looking for a defence while all searched moves lead to mate.
+            if index >= quiet_limit
+                && !tactical
+                && alpha.abs() < MATE_THRESHOLD
+                && best_score > -MATE_THRESHOLD
+            {
+                continue;
+            }
+            state
+                .play_with_threats(square, &mut self.threats)
+                .expect("search generated a legal move");
+            let parent = current_priorities
+                .as_ref()
+                .map(|priorities| (priorities, square));
+            let reduced = if index >= full_depth_moves && alpha.abs() < MATE_THRESHOLD && !tactical
+            {
+                // The null window only asks whether the move can exceed alpha.
+                // Verify a promising reduced result at the original depth.
+                match self.negamax(state, depth - 2, ply + 1, -alpha - 1, -alpha, parent) {
+                    Ok((score, _)) if -score > alpha || score.abs() >= MATE_THRESHOLD => None,
+                    result => Some(result),
+                }
+            } else {
+                None
+            };
+            let child = reduced.unwrap_or_else(|| {
+                if index == 0 || beta - alpha == 1 || depth == 1 {
+                    self.negamax(state, depth - 1, ply + 1, -beta, -alpha, parent)
+                } else {
+                    // A unit window tests whether this move can improve alpha.
+                    match self.negamax(state, depth - 1, ply + 1, -alpha - 1, -alpha, parent) {
+                        Ok((score, _)) if alpha < -score && -score < beta => {
+                            self.negamax(state, depth - 1, ply + 1, -beta, -alpha, parent)
+                        }
+                        result => result,
+                    }
+                }
+            });
+            state
+                .undo_with_threats(&mut self.threats)
+                .expect("a search move was made");
+            let score = -child?.0;
+            if score > best_score {
+                best_score = score;
+                best_move = square;
+            }
+            alpha = alpha.max(score);
+            if alpha >= beta {
+                break;
+            }
+        }
+
+        let bound = if best_score >= beta {
+            Bound::Lower
+        } else if best_score <= original_alpha {
+            Bound::Upper
+        } else {
+            Bound::Exact
+        };
+        if previous.is_none_or(|entry| entry.depth <= depth) {
+            self.table.insert(
+                key,
+                Entry {
+                    depth,
+                    score: best_score,
+                    bound,
+                    best_move,
+                },
+            );
+        }
+        Ok((best_score, Some(best_move)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::SIZE;
+
+    fn position(black: &[(usize, usize)], white: &[(usize, usize)]) -> Board {
+        let mut board = Board::default();
+        for (index, &(row, col)) in black.iter().enumerate() {
+            board.play(Square::new(row, col).unwrap()).unwrap();
+            if let Some(&(row, col)) = white.get(index) {
+                board.play(Square::new(row, col).unwrap()).unwrap();
+            }
+        }
+        board
+    }
+
+    fn neutral_model() -> ValueModel {
+        let mut bytes = b"GOMV".to_vec();
+        for number in [1, SIZE as u32, 6, 4096, 128, 32, 3] {
+            bytes.extend(number.to_le_bytes());
+        }
+        bytes.resize(32 + 4 * (4096 * 128 + 128 + 32 * 128 + 32 + 3 * 32 + 3), 0);
+        ValueModel::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn root_tactics_prioritize_winning_and_only_force_a_single_block() {
+        let choose = |path: &[u8]| {
+            let mut board = Board::default();
+            board.play_path(path).unwrap();
+            root_tactical_move(&board).map(|square| square.row() * SIZE + square.col())
+        };
+        assert_eq!(choose(&[]), None);
+        assert_eq!(choose(&[0, 13, 1, 15, 2, 17, 3]), Some(4));
+        assert_eq!(choose(&[1, 13, 2, 14, 3, 15, 4]), None);
+        assert_eq!(choose(&[0, 13, 1, 14, 2, 15, 3, 16]), Some(4));
+        assert_eq!(choose(&[0, 13, 1, 14, 2, 15, 3, 16, 4]), None);
+    }
+
+    fn search(board: &Board, time_limit: Duration) -> Search {
+        Search::new(board, time_limit, false)
+    }
+
+    #[test]
+    fn score_history_keeps_blacks_perspective_for_forced_and_finished_games() {
+        let model = neutral_model();
+        let black = [1, 26, 2, 28, 3, 30, 4, 32, 0];
+        let white = [26, 1, 28, 2, 30, 3, 32, 4, 34, 0];
+        let scores = black_score_history(&model, &black).unwrap();
+        assert_eq!(scores.len(), black.len() + 1);
+        assert_eq!(scores[0], 0.0);
+        assert_eq!(scores[7..], [1.0, 1.0, 1.0]);
+        assert_eq!(
+            black_score_history(&model, &black[..7]).unwrap(),
+            scores[..8]
+        );
+        let scores = black_score_history(&model, &white).unwrap();
+        assert_eq!(scores[8..], [-1.0, -1.0, -1.0]);
+        assert!(black_score_history(&model, &[0, 0]).is_none());
+
+        // Alternating rows of paired colors keep every line shorter than five.
+        let (black, white): (Vec<u8>, Vec<u8>) = (0..CELL_COUNT as u8)
+            .partition(|&cell| (usize::from(cell) / SIZE + usize::from(cell) % SIZE / 2) % 2 == 0);
+        let mut white = white.into_iter();
+        let draw: Vec<_> = black
+            .into_iter()
+            .flat_map(|cell| std::iter::once(cell).chain(white.next()))
+            .collect();
+        let mut board = Board::default();
+        assert!(board.play_path(&draw).is_some());
+        assert_eq!(board.outcome(), Some(Outcome::Draw));
+        assert_eq!(
+            black_score_history(&model, &draw).unwrap().last(),
+            Some(&0.0)
+        );
+    }
+
+    const ATTACK: [(usize, usize); 6] = [(6, 1), (6, 2), (6, 4), (4, 3), (5, 3), (6, 3)];
+    const QUIET_REPLY: [(usize, usize); 5] = [(6, 0), (0, 0), (0, 2), (0, 4), (0, 6)];
+
+    #[test]
+    fn leaf_proves_a_two_four_win_and_checks_the_forced_defence() {
+        let model = neutral_model();
+        let before = model.position(position(&ATTACK[..5], &QUIET_REPLY));
+        let mut attack = search(before.board(), Duration::from_secs(1));
+        assert_eq!(attack.leaf(&before, 0).ok(), Some(MATE - 5));
+        let after = model.position(position(&ATTACK, &QUIET_REPLY));
+        let mut defence = search(after.board(), Duration::from_secs(1));
+        assert_eq!(defence.leaf(&after, 1).ok(), Some(-MATE + 5));
+        assert!(attack.vcf_nodes > 0 && defence.vcf_nodes > 0);
+    }
+
+    #[test]
+    fn tactical_leaf_cache_reuses_root_independent_mate_distance() {
+        let model = neutral_model();
+        let state = model.position(position(&ATTACK[..5], &QUIET_REPLY));
+        let mut search = search(state.board(), Duration::from_secs(1));
+        assert_eq!(search.leaf(&state, 2).ok(), Some(MATE - 7));
+        let vcf_nodes = search.vcf_nodes;
+        assert_eq!(search.leaf(&state, 6).ok(), Some(MATE - 11));
+        assert_eq!(search.vcf_nodes, vcf_nodes);
+        assert_eq!(search.vcf_cache_hits, 1);
+    }
+
+    #[test]
+    fn root_preview_preserves_every_candidate_and_restores_the_board() {
+        let model = neutral_model();
+        let mut board = Board::default();
+        board.play_path(&[73, 97, 59]).unwrap();
+        let mut state = model.position(board.clone());
+        let mut threats = ThreatTable::new(&board);
+        let start = state.evaluate();
+        assert!(probe_root(&mut state, &mut threats, Duration::from_secs(1)).is_some());
+        assert_eq!(state.board().cells(), board.cells());
+        assert_eq!(state.evaluate(), start);
+        assert_eq!(
+            threats.moves(board.to_move(), None),
+            ordered_root_candidates(&board)
+        );
+        let sorted_by_index = |mut candidates: Vec<Square>| {
+            candidates.sort_by_key(|square| (square.row(), square.col()));
+            candidates
+        };
+        assert_eq!(
+            sorted_by_index(preview_root_candidates(
+                &board,
+                &model,
+                Duration::from_secs(1)
+            )),
+            sorted_by_index(ordered_root_candidates(&board)),
+        );
+        assert_eq!(
+            preview_root_candidates(&board, &model, Duration::ZERO),
+            ordered_root_candidates(&board),
+        );
+    }
+
+    #[test]
+    fn mandatory_block_can_win_by_creating_a_counter_four() {
+        let model = neutral_model();
+        let board = position(&ATTACK, &[(6, 0), (3, 5), (4, 5), (5, 5), (0, 0)]);
+        let state = model.position(board.clone());
+        assert_eq!(
+            search(&board, Duration::from_secs(1)).leaf(&state, 0).ok(),
+            Some(MATE - 3)
+        );
+        let result = best_move_with_value(&board, &model, 3, Duration::ZERO).unwrap();
+        assert_eq!(result.best_move, Square::new(6, 5).unwrap());
+        assert_eq!((result.depth, result.vcf_nodes), (0, 0));
+    }
+
+    #[test]
+    fn vcf_exhaustion_is_inconclusive_and_deadline_does_not_change_the_board() {
+        let model = neutral_model();
+        let state = model.position(position(&ATTACK[..5], &QUIET_REPLY));
+        let board = state.board();
+        let cells = board.cells();
+        let wdl = state.evaluate();
+        let result = search(board, Duration::from_secs(1)).vcf_attack(
+            board.to_move(),
+            VCF_MAX_FOURS,
+            &mut 0,
+        );
+        assert_eq!(result.ok(), Some(None));
+        assert!(search(board, Duration::ZERO).leaf(&state, 0).is_err());
+        assert_eq!(state.board().cells(), cells);
+        assert_eq!(state.evaluate(), wdl);
+    }
+}

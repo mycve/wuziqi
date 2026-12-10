@@ -1,0 +1,11 @@
+[package]
+name = "wuziqi"
+version = "0.1.0"
+edition = "2024"
+default-run = "wuziqi"
+
+[workspace]
+members = ["rules-ffi", "web-play"]
+
+[dependencies]
+ethnum = "1.5.3"

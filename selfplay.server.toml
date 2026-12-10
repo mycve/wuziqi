@@ -1,0 +1,37 @@
+# 双路 AMD EPYC 9554 负责自博弈，参数更新使用一张 GPU。
+output = "target/alphazero-root128-leaf32-scratch-fixed"
+resume = true
+async_selfplay = true
+policy = "cnn_root128"
+center_value = true
+training_device = "cuda"
+cuda_memory_limit_mb = 1024
+opening_fraction = 0.0
+seed = 42
+games = 1024
+parallel_games = 448
+torch_threads = 32
+selfplay_workers = 128
+selfplay_worker_threads = 1
+simulations = 256
+replay_capacity = 300_000
+# 每轮训练抽样数按新增局面计算，向上取整到完整批次。
+training_sample_ratio = 0.75
+batch_size = 256
+validation_games = 8
+
+[early_stop]
+window = 5
+patience = 8
+min_delta = 0.005
+
+[exploration]
+# 落子温度和根先验温度共用按 19×19 换算的半衰期。
+temperature = 0.75
+temperature_final = 0.15
+temperature_halflife_19x19 = 6.0
+root_temperature = 1.8
+root_temperature_final = 1.2
+dirichlet_fraction = 0.25
+dirichlet_total_concentration = 10.83
+vcf_sampling_guard = true
