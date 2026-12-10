@@ -6,8 +6,8 @@ d4_value = true
 training_device = "cuda"
 opening_fraction = 0.0
 seed = 42
+# 每收到这么多局棋谱就触发一次训练，worker 始终保有 8 盘。
 games = 128
-parallel_games = 32
 torch_threads = 8
 selfplay_workers = 8
 selfplay_worker_threads = 2
@@ -16,11 +16,6 @@ replay_capacity = 100_000
 steps = 24
 batch_size = 256
 validation_games = 8
-
-[early_stop]
-window = 5
-patience = 8
-min_delta = 0.005
 
 [exploration]
 # 落子温度和根先验温度共用按 19×19 换算的半衰期。

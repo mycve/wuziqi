@@ -16,6 +16,13 @@ class Exploration:
     dirichlet_fraction: float = 0.25
     dirichlet_total_concentration: float = 10.83
     vcf_sampling_guard: bool = False
+    nn_policy_temperature: float = 1.0
+    cpuct: float = 1.5
+    cpuct_log: float = 0.0
+    cpuct_base: float = 500.0
+    cpuct_visit_offset: float = 0.0
+    fpu_reduction: float | None = None
+    root_fpu_reduction: float | None = None
 
     def __post_init__(self) -> None:
         if type(self.vcf_sampling_guard) is not bool:
@@ -23,10 +30,17 @@ class Exploration:
         if type(self.dirichlet_fraction) not in (int, float) or not 0 <= self.dirichlet_fraction <= 1:
             raise ValueError("exploration.dirichlet_fraction must be between 0 and 1")
         for key in ("temperature", "temperature_final", "temperature_halflife_19x19",
-                    "root_temperature", "root_temperature_final", "dirichlet_total_concentration"):
+                    "root_temperature", "root_temperature_final", "dirichlet_total_concentration",
+                    "nn_policy_temperature", "cpuct", "cpuct_base"):
             value = getattr(self, key)
             if type(value) not in (int, float) or not isfinite(value) or value <= 0:
                 raise ValueError(f"exploration.{key} must be positive and finite")
+        for key in ("cpuct_log", "cpuct_visit_offset", "fpu_reduction", "root_fpu_reduction"):
+            value = getattr(self, key)
+            if value is None and key in ("fpu_reduction", "root_fpu_reduction"):
+                continue
+            if type(value) not in (int, float) or not isfinite(value) or value < 0:
+                raise ValueError(f"exploration.{key} must be nonnegative and finite")
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,12 +90,12 @@ class RunConfig:
     resume: bool = True
     center_value: bool = False
     d4_value: bool = False
+    motif_value: bool = False
     regional_value: bool = False
     value_threats: bool = False
     point_value: bool = False
     seed: int = 42
     games: int = 16
-    parallel_games: int = 16
     torch_threads: int = 4
     selfplay_workers: int = 1
     selfplay_worker_threads: int = 2
@@ -150,6 +164,11 @@ class RunConfig:
             raise ValueError("center_value must be a boolean")
         if type(config.d4_value) is not bool:
             raise ValueError("d4_value must be a boolean")
+        if type(config.motif_value) is not bool:
+            raise ValueError("motif_value must be a boolean")
+        if config.motif_value and (config.d4_value or config.center_value or config.regional_value
+                                   or config.value_threats or config.point_value):
+            raise ValueError("motif_value cannot be combined with other Value architectures")
         if config.d4_value and (config.center_value or config.regional_value or config.value_threats or config.point_value):
             raise ValueError("d4_value cannot be combined with other Value architectures")
         if type(config.regional_value) is not bool:
@@ -160,7 +179,9 @@ class RunConfig:
             raise ValueError("point_value must be a boolean")
         if config.point_value and (config.regional_value or config.value_threats or config.center_value):
             raise ValueError("point_value cannot be combined with other Value architectures")
-        if config.policy not in ("cnn", "cnn32", "cnn_root128", "cnn_d4_root128", "sparse", "sparse_vector"):
+        if config.policy not in (
+            "cnn", "cnn32", "cnn_dilated48x8", "cnn_root128", "cnn_d4_root128", "sparse", "sparse_vector",
+        ):
             raise ValueError("unknown policy architecture")
         if config.training_device not in ("cpu", "cuda"):
             raise ValueError('training_device must be "cpu" or "cuda"')
@@ -192,9 +213,9 @@ class RunConfig:
         if type(config.seed) is not int or not 0 <= config.seed < 2**64:
             raise ValueError("seed must be an unsigned 64-bit integer")
         for item in (
-            "games", "parallel_games", "torch_threads", "selfplay_workers", "selfplay_worker_threads",
+            "games", "torch_threads", "selfplay_workers", "selfplay_worker_threads",
             "simulations", "replay_capacity", "steps",
-            "batch_size", "validation_games",
+            "batch_size",
             "early_stop_start_round",
         ):
             value = getattr(config, item)
@@ -202,4 +223,6 @@ class RunConfig:
                 raise ValueError(f"{item} must be a positive integer")
         if config.simulations > 65_535:
             raise ValueError("simulations must fit the 16-bit replay visit counters")
+        if type(config.validation_games) is not int or config.validation_games < 0:
+            raise ValueError("validation_games must be a nonnegative integer")
         return config

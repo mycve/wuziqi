@@ -186,7 +186,10 @@ class D4ValueNetwork(CenteredValueNetwork):
 
     @torch.no_grad()
     def export_accumulator(self) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = self.embedding.weight[self.canonical_codes] * self.accumulator_scale
+        return self._export_rows(self.embedding.weight[self.canonical_codes])
+
+    def _export_rows(self, codebook: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = codebook * self.accumulator_scale
         bias = self.accumulator_bias - rows[self.empty_codes].sum(dim=0)
         # On a power-of-two grid, all intermediate add/subtract operations
         # remain exact in Rust's f32 accumulator when the integer bound fits.
@@ -201,6 +204,72 @@ class D4ValueNetwork(CenteredValueNetwork):
         if not float(integer_bound) < 1 << 24:
             raise ValueError("D4 Value accumulator exceeds the exact integer range")
         return rows, bias
+
+
+class MotifValueNetwork(D4ValueNetwork):
+    """Share short Gomoku patterns and keep a small residual for tactical lines."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        del self.embedding
+        self.motif4 = nn.Embedding(4**4, ACCUMULATOR)
+        self.motif5 = nn.Embedding(4**5, ACCUMULATOR)
+        nn.init.normal_(self.motif4.weight, std=0.006)
+        nn.init.normal_(self.motif5.weight, std=0.006)
+        codes = torch.arange(PATTERNS)
+        for length in (4, 5):
+            places = WINDOW_PLACES[:length]
+            offsets = WINDOW_PLACES[:WINDOW_SIZE - length + 1]
+            motifs = (self.canonical_codes[:, None] // offsets) % 4**length
+            reversed_motifs = ((motifs[..., None] // places % 4) * places.flip(0)).sum(dim=-1)
+            self.register_buffer(f"motifs{length}", torch.minimum(motifs, reversed_motifs), persistent=False)
+
+        # Preserve the endpoints of six-cell windows that contain a potential
+        # five with at least three friendly stones and no blockers.
+        five = (codes[:, None] // WINDOW_PLACES % 4).unfold(1, 5, 1)
+        tactical = torch.zeros(PATTERNS, dtype=torch.bool)
+        for color in (1, 2):
+            friendly = five == color
+            tactical |= ((friendly.sum(dim=2) >= 3) & ((five == 0) | friendly).all(dim=2)).any(dim=1)
+        active = torch.unique(self.canonical_codes[tactical])
+        indices = torch.zeros(PATTERNS, dtype=torch.long)
+        indices[active] = 1 + torch.arange(len(active))
+        self.register_buffer("tactical_ids", indices[self.canonical_codes], persistent=False)
+        self.residual = nn.Embedding(len(active) + 1, 16, padding_idx=0)
+        nn.init.normal_(self.residual.weight, std=0.01)
+        with torch.no_grad():
+            self.residual.weight[0].zero_()
+        self.project = nn.Linear(16, ACCUMULATOR, bias=False)
+
+    def encode(self, stones: torch.Tensor, to_move: torch.Tensor) -> torch.Tensor:
+        device = self.accumulator_scale.device
+        return batch_value_features(stones.to(device), to_move.to(device), self.window_indices, self.window_places)
+
+    def codebook(self) -> torch.Tensor:
+        four = self.motif4(self.motifs4).sum(dim=1) / 3**0.5
+        five = self.motif5(self.motifs5).sum(dim=1) / 2**0.5
+        return four + five + self.project(self.residual(self.tactical_ids))
+
+    def accumulator_input(self, features: torch.Tensor) -> torch.Tensor:
+        rows = self.codebook()
+        counts = rows.new_zeros((len(features), PATTERNS))
+        indices = self.canonical_codes[features]
+        counts.scatter_add_(1, indices, torch.ones_like(indices, dtype=counts.dtype))
+        return (counts @ rows - rows[self.empty_codes].sum(dim=0)) * self.accumulator_scale + self.accumulator_bias
+
+    @torch.no_grad()
+    def folded(self) -> D4ValueNetwork:
+        model = D4ValueNetwork().to(self.accumulator_scale.device)
+        model.embedding.weight.copy_(self.codebook())
+        model.accumulator_bias.copy_(self.accumulator_bias)
+        model.accumulator_scale.copy_(self.accumulator_scale)
+        model.hidden.load_state_dict(self.hidden.state_dict())
+        model.output.load_state_dict(self.output.state_dict())
+        return model.eval()
+
+    @torch.no_grad()
+    def export_accumulator(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._export_rows(self.codebook())
 
 
 class RegionalValueNetwork(CenteredValueNetwork):
@@ -351,7 +420,9 @@ class PointValueNetwork(ValueNetwork):
 
 
 def value_from_weights(weights: dict[str, torch.Tensor]) -> ValueNetwork:
-    if "d4_invariant" in weights:
+    if "motif4.weight" in weights:
+        model = MotifValueNetwork()
+    elif "d4_invariant" in weights:
         model = D4ValueNetwork()
     elif weights["embedding.weight"].shape == (POINT_PATTERNS, POINT_CHANNELS):
         model = PointValueNetwork()

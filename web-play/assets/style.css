@@ -136,6 +136,8 @@ button:focus-visible, input:focus-visible + span, #move-time:focus-visible {
   background: #f2913f;
 }
 .point.winning .stone { outline: 3px solid #226753; outline-offset: 2px; }
+.point.suggested .stone { opacity: 1; border: 2px dashed #175a48; background: #edf7edbb; }
+[hidden] { display: none !important; }
 .board-caption { display: flex; justify-content: space-between; gap: 12px; margin: 0; padding: 16px 0 16px 24px; }
 .board-caption div { display: flex; align-items: baseline; gap: 8px; }
 .board-caption dt, .search-data dt { font-size: .83rem; color: var(--muted); }
@@ -189,6 +191,7 @@ legend { display: block; font-size: .87rem; font-weight: 700; padding: 0; margin
 .segmented input:checked + span { background: #fff; color: #173d33; font-weight: 700; box-shadow: 0 1px 3px #173d3320; }
 .time-setting, .time-field { display: flex; align-items: center; gap: 8px; }
 .time-setting { justify-content: space-between; font-size: .87rem; font-weight: 700; }
+.time-setting + .time-setting { margin-top: 8px; }
 .time-field { color: var(--muted); font-weight: 400; }
 .time-field input { width: 7rem; padding: 7px 10px; border: 1px solid #d2ded4; border-radius: 7px; color: var(--ink); font: inherit; font-size: 1rem; font-variant-numeric: tabular-nums; }
 .actions { display: grid; grid-template-columns: 1.35fr 1fr; gap: 8px; margin-top: 17px; }
@@ -197,6 +200,7 @@ legend { display: block; font-size: .87rem; font-weight: 700; padding: 0; margin
 .primary:not(:disabled):hover { background: #27624e; }
 .secondary { background: #f3f6f1; border: 1px solid #d2ded4; color: #234b3c; }
 .secondary:not(:disabled):hover { background: #e4ede5; }
+.secondary[aria-pressed="true"] { background: #e0ece4; border-color: #226753; }
 button:disabled { opacity: .48; cursor: default; }
 .error { margin: 12px 0 0; color: #9c2525; font-size: .85rem; line-height: 1.5; }
 .search-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

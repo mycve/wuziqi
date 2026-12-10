@@ -7,9 +7,9 @@ from time import perf_counter
 import torch
 
 from .policy import ConvolutionPolicy, SplitPolicyNetwork, policy_planes
-from .rules import CELL_COUNT, FORCED_LOSS, NO_LOSS_PROVEN, SIZE, Position, Rules
+from .rules import CELL_COUNT, FORCED_LOSS, NO_LOSS_PROVEN, SIZE, Position, Rules, SearchParameters
 from .run_config import Exploration
-from .value import PointValueNetwork, ThreatValueNetwork, ValueNetwork, batch_value_features
+from .value import MotifValueNetwork, PointValueNetwork, ThreatValueNetwork, ValueNetwork, batch_value_features
 
 
 def katagomo_temperature(plies: int, early: float, late: float, halflife: float) -> float:
@@ -98,9 +98,12 @@ class Mcts:
         if isinstance(value, ThreatValueNetwork):
             rules.enable_value_threats()
         self.value = value
+        self.value_forward = value
         self.exploration = exploration
 
-    def prepare_policy(self) -> None:
+    def prepare_inference(self) -> None:
+        if isinstance(self.value, MotifValueNetwork):
+            self.value_forward = self.value.folded()
         if self.policy is not None:
             self.policy_forward = self.policy.cpu_inference()
             if isinstance(self.policy, SplitPolicyNetwork):
@@ -110,6 +113,7 @@ class Mcts:
 
     def _evaluate_live(self, positions: list[Position], *, root: bool = False) -> torch.Tensor:
         policy_forward = self.root_policy_forward if root and self.root_policy_forward is not None else self.policy_forward
+        temperature = 1.0 if self.exploration is None else self.exploration.nn_policy_temperature
         codes = [position.value_codes for position in positions]
         point_value = isinstance(self.value, PointValueNetwork)
         threats = [position.value_threats for position in positions] if isinstance(self.value, ThreatValueNetwork) else []
@@ -121,8 +125,13 @@ class Mcts:
             priors = torch.frombuffer(
                 bytearray().join(position.sparse_priors for position in positions), dtype=torch.float32,
             ).reshape(-1, CELL_COUNT)
+            if temperature != 1.0:
+                priors = priors.pow(1 / temperature)
+                priors = priors / priors.sum(dim=1, keepdim=True)
         else:
             logits = policy_forward(policy_planes(stones, turns))
+            if temperature != 1.0:
+                logits = logits / temperature
             priors = logits.masked_fill(stones != 0, -torch.inf).softmax(dim=1)
         if point_value:
             features = self.value.encode(stones, turns)
@@ -139,7 +148,7 @@ class Mcts:
             else:
                 counts = self.value.threat_counts(stones, turns)
             features = torch.cat((features, counts), dim=1)
-        wdl = self.value(features).softmax(dim=1)
+        wdl = self.value_forward(features).softmax(dim=1)
         return torch.cat((priors, wdl), dim=1).to(dtype=torch.float64)
 
     @torch.inference_mode()
@@ -160,7 +169,12 @@ class Mcts:
                 priors = evaluation[:CELL_COUNT].tolist()
                 katagomo_root_prior(priors, game.position.stones, game.rng, len(game.moves), explore)
                 evaluation[:CELL_COUNT] = torch.tensor(priors, dtype=torch.float64)
-        self.rules.search_start([(game.slot, game.moves) for game in games], roots)
+        parameters = None if explore is None else SearchParameters(
+            explore.cpuct, explore.cpuct_log, explore.cpuct_base, explore.cpuct_visit_offset,
+            -1.0 if explore.fpu_reduction is None else explore.fpu_reduction,
+            -1.0 if explore.root_fpu_reduction is None else explore.root_fpu_reduction,
+        )
+        self.rules.search_start([(game.slot, game.moves) for game in games], roots, parameters)
         if explore is not None:
             tactics = self.rules.search_root_tactics(len(games))
 

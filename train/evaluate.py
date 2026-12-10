@@ -67,8 +67,8 @@ def paired_openings(openings: list[tuple[int, ...]]) -> list[Fixture]:
 def play_matches(
     old: Mcts, new: Mcts, fixtures: list[Fixture], parallel_games: int, *, simulations: int = SIMULATIONS,
 ) -> list[Match]:
-    old.prepare_policy()
-    new.prepare_policy()
+    old.prepare_inference()
+    new.prepare_inference()
     rules = new.rules
     waiting = iter(enumerate(fixtures))
     active: dict[int, tuple[int, Fixture, SearchRoot]] = {}
@@ -140,8 +140,11 @@ def main() -> None:
     parser.add_argument("--new", type=Path, required=True, help="new checkpoint directory")
     parser.add_argument("--old", type=Path, required=True, help="old checkpoint directory")
     parser.add_argument("--pairs", type=int, default=16, help="number of distinct openings")
+    parser.add_argument("--parallel-games", type=int, default=16, help="number of concurrent evaluation games")
     parser.add_argument("--output", type=Path, required=True, help="evaluation report JSON")
     args = parser.parse_args()
+    if args.parallel_games < 1:
+        parser.error("--parallel-games must be positive")
     try:
         config = RunConfig.load(args.config)
         fixtures = fixtures_for(args.pairs, config.seed)
@@ -157,7 +160,7 @@ def main() -> None:
                 parser.error(f"checkpoint is missing {filename}: {checkpoint}")
 
     torch.set_num_threads(config.torch_threads)
-    parallel = min(config.parallel_games, len(fixtures))
+    parallel = min(args.parallel_games, len(fixtures))
     with Rules(config.rules_lib, parallel) as rules:
         old, new = load_engine(rules, args.old), load_engine(rules, args.new)
         matches = play_matches(old, new, fixtures, parallel)

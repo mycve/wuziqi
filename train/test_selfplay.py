@@ -1,7 +1,10 @@
+import json
 from pathlib import Path
 from multiprocessing import get_context
+from queue import Queue
 from random import Random
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import Mock
 
@@ -10,7 +13,7 @@ import torch
 from .arena import ArenaProgress, ArenaResult, assess, opening_pairs
 from .evaluate import SIMULATIONS, fixtures_for, play_matches, summarize
 from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature, sample_guarded
-from .policy import PolicyNetwork, SplitPolicyNetwork, policy_from_weights, policy_planes
+from .policy import DilatedPolicyNetwork, PolicyNetwork, SplitPolicyNetwork, policy_from_weights, policy_planes
 from .replay import Replay, Sample
 from .rules import (
     CELL_COUNT, EVALUATION_WIDTH, FORCED_LOSS, NO_LOSS_PROVEN, POLICY_WEIGHTS,
@@ -18,16 +21,40 @@ from .rules import (
 )
 from .run_config import ArenaConfig, EarlyStopConfig, Exploration, RunConfig
 from .selfplay import TrainingPlateau, select_openings, train_batch
-from .selfplay_games import Game, collect_games
+from .selfplay_games import Game, PublishedWeights, collect_games, write_games
 from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .sparse_policy import SparsePolicyNetwork, logits_for
 from .value import (
-    CenteredValueNetwork, D4ValueNetwork, ThreatValueNetwork, ValueNetwork,
+    CenteredValueNetwork, D4ValueNetwork, MotifValueNetwork, ThreatValueNetwork, ValueNetwork,
     batch_value_features, clipped_value_activation, value_features, value_from_weights,
 )
 
 
 class MctsTests(unittest.TestCase):
+    def test_motif_value_refolds_after_training(self) -> None:
+        model = MotifValueNetwork()
+        board = torch.zeros(CELL_COUNT, dtype=torch.uint8)
+        board[[55, 56, 57]] = 1
+        board[[69, 83, 85]] = 2
+        boards = torch.stack([board[list(symmetry)] for symmetry in SYMMETRIES])
+        features = model.encode(boards, torch.ones(len(boards), dtype=torch.long))
+        optimizer = torch.optim.AdamW(model.parameters())
+        model(features).square().mean().backward()
+        optimizer.step()
+        model = value_from_weights(model.state_dict()).eval()
+        self.assertIsInstance(model, MotifValueNetwork)
+        with torch.inference_mode():
+            logits = model(features)
+            torch.testing.assert_close(logits, logits[:1].expand_as(logits), atol=1e-6, rtol=0)
+            weights, _ = model.export_accumulator()
+            self.assertTrue(torch.equal(weights, weights[model.reverse_codes]))
+            mcts = Mcts(Mock(spec=Rules), PolicyNetwork().eval(), model)
+            mcts.prepare_inference()
+            torch.testing.assert_close(mcts.value_forward(features), logits, atol=1e-6, rtol=0)
+            model.output.bias[0] += 1
+            mcts.prepare_inference()
+            torch.testing.assert_close(mcts.value_forward(features), model(features), atol=1e-6, rtol=0)
+
     def test_d4_value_shares_reversed_windows_and_round_trips(self) -> None:
         model = D4ValueNetwork()
         model.initialize_centered(CenteredValueNetwork().state_dict())
@@ -62,34 +89,74 @@ class MctsTests(unittest.TestCase):
             counterwin = rules.review_vct([82, 27, 84, 28, 96, 29, 70, 30])
             self.assertIsNone(counterwin.verified_plies)
 
-    def test_pipeline_produces_the_next_batch_and_recovers_it_on_restart(self) -> None:
+    def test_pipeline_keeps_collecting_and_recovers_a_partial_batch(self) -> None:
         with TemporaryDirectory() as directory:
             output = Path(directory)
-            context = get_context("spawn")
             samples = [Sample((0,) * CELL_COUNT, 1, (1,) + (0,) * (CELL_COUNT - 1), WIN)]
-            sources = []
-
-            def collect(index, source):
-                sources.append((index, source))
-                return [Game([0], "black", samples)], 1.0, 2.0
-
-            with output_lock(output), SelfplayPipeline(output, 0, context.Event(), 2, collect) as pipe:
+            inbox = Queue()
+            replay = Replay(10)
+            with output_lock(output), SelfplayPipeline(output, 0, Event(), 2, replay, inbox, []) as pipe:
                 with self.assertRaisesRegex(RuntimeError, "cannot lock training output"), output_lock(output):
                     pass
+                for source in (0, 0, 0, 1, 1):
+                    inbox.put((Game([0], "black", samples, source_round=0, final_source_round=source), .1))
                 records, metadata = pipe.get(1)
                 self.assertTrue(records.is_file())
                 self.assertEqual(metadata["source_round"], 0)
-                second, _ = pipe.get(2)
-                self.assertTrue(second.is_file())
-                self.assertEqual(sources, [(1, 0), (2, 0)])
+                _, following = pipe.get(2)
+                self.assertEqual(following["latest_source_round"], 1)
+                self.assertGreaterEqual(len(replay), 4)
                 pipe.committed(1)
-                self.assertFalse(records.exists())
-            with SelfplayPipeline(output, 1, context.Event(), 2, collect) as restored:
-                second, metadata = restored.get(2)
-                self.assertTrue(second.is_file())
-                self.assertEqual(metadata["positions"], 1)
-                restored.committed(2)
+                pipe.committed(2)
+            self.assertEqual(len(replay), 5)
+            with (output / "pending" / "round-003" / "games.jsonl").open("ab") as partial:
+                partial.write(b'{"truncated":')
+            inbox = Queue()
+            replay = Replay(10)
+            with SelfplayPipeline(output, 2, Event(), 2, replay, inbox, []) as restored:
+                self.assertEqual(len(replay), 1)
+                inbox.put((Game([1], "black", samples, source_round=2, final_source_round=2), .1))
+                _, metadata = restored.get(3)
+                self.assertEqual(metadata["positions"], 2)
+                self.assertEqual(metadata["latest_source_round"], 2)
+                restored.committed(3)
             self.assertEqual(list((output / "pending").iterdir()), [])
+
+    def test_pipeline_archives_legacy_pending_batches(self) -> None:
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            games = [Game([0], "black", [])]
+            for index, source in ((2, 0), (3, 1)):
+                path = output / "pending" / f"round-{index:03d}"
+                path.mkdir(parents=True)
+                write_games(path / "games.jsonl", games)
+                (path / "metadata.json").write_text(json.dumps({"source_round": source}), encoding="utf-8")
+
+            inbox = Queue()
+            with SelfplayPipeline(output, 1, Event(), 1, Replay(8), inbox, []) as pipe:
+                inbox.put((Game([0], "black", [], source_round=1, final_source_round=1), .1))
+                self.assertEqual(pipe.get(2)[1]["source_round"], 1)
+                pipe.committed(2)
+            archived = list((output / "pending").glob("stale-*/round-*/games.jsonl"))
+            self.assertEqual(sorted(path.parent.name for path in archived), ["round-002", "round-003"])
+
+    def test_shared_weights_publish_both_models_without_mutating_worker_copies(self) -> None:
+        context = get_context("spawn")
+        policy = {"weight": torch.tensor([1.25], dtype=torch.float64)}
+        value = {"weight": torch.tensor([3], dtype=torch.int64)}
+        published = PublishedWeights(context.Value("q", 0), policy, value)
+        index, snapshot_policy, snapshot_value = published.read_after(-1)
+        self.assertEqual(index, 0)
+        self.assertIsNone(published.read_after(0))
+        policy["weight"].mul_(2)
+        value["weight"].add_(1)
+        published.publish(1, policy, value)
+        current, new_policy, new_value = published.read_after(0)
+        self.assertEqual(current, 1)
+        self.assertEqual(snapshot_policy["weight"].item(), 1.25)
+        self.assertEqual(snapshot_value["weight"].item(), 3)
+        torch.testing.assert_close(new_policy["weight"], policy["weight"])
+        torch.testing.assert_close(new_value["weight"], value["weight"])
 
     def test_cpu_value_inference_sums_the_same_embeddings(self) -> None:
         model = ValueNetwork()
@@ -154,6 +221,22 @@ class MctsTests(unittest.TestCase):
         self.assertEqual(choose_move(2, counts, rng, 0), 2)
         rng.choices.assert_called_once()
 
+    def test_katagomo_temperature_softens_the_leaf_prior_only(self) -> None:
+        stones = b"\x01" + bytes(CELL_COUNT - 1)
+        position = Position(stones, 2, "live")
+        mcts = Mcts(Mock(spec=Rules), PolicyNetwork(), ValueNetwork().eval())
+        logits = torch.zeros((1, CELL_COUNT))
+        logits[0, 1] = 2
+        mcts.policy_forward = Mock(return_value=logits)
+        with torch.inference_mode():
+            baseline = mcts._evaluate_live([position])
+            mcts.exploration = Exploration(nn_policy_temperature=1.1)
+            softened = mcts._evaluate_live([position])
+        self.assertEqual(float(softened[0, 0]), 0)
+        self.assertLess(float(softened[0, 1]), float(baseline[0, 1]))
+        self.assertGreater(float(softened[0, 2]), float(baseline[0, 2]))
+        torch.testing.assert_close(softened[:, CELL_COUNT:], baseline[:, CELL_COUNT:])
+
     def test_katagomo_root_noise_keeps_total_concentration_and_masks_occupied_cells(self) -> None:
         self.assertAlmostEqual(katagomo_temperature(0, 0.75, 0.15, 6), 0.75)
         self.assertAlmostEqual(katagomo_temperature(12, 0.75, 0.15, 6), 0.229107, places=5)
@@ -195,7 +278,7 @@ class RulesTests(unittest.TestCase):
         opening = (0, SIZE, 1, SIZE + 2, 2, SIZE + 4, 3, SIZE + 6)
         with Rules(library, 1) as rules:
             mcts = Mcts(rules, None, ValueNetwork().eval(), sparse_weights=torch.zeros(POLICY_WEIGHTS))
-            game, = collect_games(mcts, [42], 8, 1, openings=[opening])
+            game, = collect_games(mcts, [42], 8, openings=[opening])
         self.assertEqual(game.moves, [*opening, 4])
         self.assertEqual(game.opening_plies, len(opening))
         sample, = game.samples
@@ -237,7 +320,7 @@ class RulesTests(unittest.TestCase):
             mcts = Mcts(rules, None, value, sparse_weights=policy.weights.detach())
             before, = rules.positions([(0, [])])
             train_batch(policy, value, policy_optimizer, value_optimizer, [sample], rules)
-            mcts.prepare_policy()
+            mcts.prepare_inference()
             after, = rules.positions([(0, [])])
         previous = torch.frombuffer(bytearray(before.sparse_priors), dtype=torch.float32)
         updated = torch.frombuffer(bytearray(after.sparse_priors), dtype=torch.float32)
@@ -342,7 +425,7 @@ class SupervisionTests(unittest.TestCase):
         policy = policy_from_weights(SplitPolicyNetwork().state_dict()).eval()
         self.assertIsInstance(policy, SplitPolicyNetwork)
         mcts = Mcts(Mock(spec=Rules), policy, ValueNetwork().eval())
-        mcts.prepare_policy()
+        mcts.prepare_inference()
         stones = bytes([1] + [0] * (CELL_COUNT - 1))
         position = Position(stones, 2, "live")
         cells = torch.tensor([list(stones)])
@@ -355,6 +438,25 @@ class SupervisionTests(unittest.TestCase):
             priors.append(output)
         torch.testing.assert_close(priors[0][:, CELL_COUNT:], priors[1][:, CELL_COUNT:])
         self.assertFalse(torch.equal(priors[0][:, :CELL_COUNT], priors[1][:, :CELL_COUNT]))
+
+    @torch.inference_mode()
+    def test_dilated_policy_restores_and_shares_one_root_and_leaf_network(self) -> None:
+        policy = DilatedPolicyNetwork().eval()
+        restored = policy_from_weights(policy.state_dict()).eval()
+        self.assertIsInstance(restored, DilatedPolicyNetwork)
+        self.assertEqual(sum(p.numel() for p in restored.parameters()), 61633)
+        self.assertEqual([block.conv[2].dilation[0] for block in restored.trunk[2:]], [1, 2] * 4)
+        mcts = Mcts(Mock(spec=Rules), restored, ValueNetwork().eval())
+        mcts.prepare_inference()
+        stones = bytes([1] + [0] * (CELL_COUNT - 1))
+        position = Position(stones, 2, "live")
+        cells = torch.tensor([list(stones)])
+        expected = policy(policy_planes(cells, torch.tensor([2]))).div(
+            mcts.exploration.nn_policy_temperature
+        ).masked_fill(cells != 0, -torch.inf).softmax(dim=1)
+        for root in (False, True):
+            actual = mcts._evaluate_live([position], root=root)[:, :CELL_COUNT].float()
+            torch.testing.assert_close(actual, expected, rtol=0, atol=3e-6)
 
     @torch.inference_mode()
     def test_cpu_policy_layout_preserves_move_logits(self) -> None:
@@ -466,7 +568,7 @@ class LoopTests(unittest.TestCase):
             path.write_text('output = "results"\n', encoding="utf-8")
             config = RunConfig.load(path)
             self.assertEqual(config.output, Path(temporary) / "results")
-            self.assertEqual((config.simulations, config.parallel_games, config.replay_capacity), (128, 16, 500_000))
+            self.assertEqual((config.simulations, config.replay_capacity), (128, 500_000))
             self.assertEqual(config.torch_threads, 4)
             self.assertEqual(config.exploration, Exploration())
             path.write_text("simulations = 0", encoding="utf-8")

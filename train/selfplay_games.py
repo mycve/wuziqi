@@ -1,10 +1,11 @@
 from concurrent.futures import ProcessPoolExecutor
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from io import BytesIO
 import json
 from multiprocessing.synchronize import Event
 from pathlib import Path
+from queue import Full
 from random import Random
 from time import perf_counter, process_time
 
@@ -19,6 +20,9 @@ from .value import value_from_weights
 
 
 _worker_stop: Event | None = None
+_completed_games = None
+_published_weights = None
+STREAM_GAMES_PER_WORKER = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,12 +31,27 @@ class Game:
     outcome: str
     samples: list[Sample]
     opening_plies: int = 0
+    source_round: int | None = None
+    final_source_round: int | None = None
+
+
+def game_json(game: Game, cpu_seconds: float = 0.0, elapsed: float = 0.0) -> str:
+    return json.dumps({
+        "moves": game.moves, "outcome": game.outcome, "opening_plies": game.opening_plies,
+        "source_round": game.source_round, "final_source_round": game.final_source_round,
+        "selfplay_cpu_seconds": cpu_seconds,
+        "selfplay_elapsed_seconds": elapsed,
+        "samples": [
+            {"stones": sample.stones, "to_move": sample.to_move, "visits": sample.visits, "wdl": sample.wdl}
+            for sample in game.samples
+        ],
+    }, separators=(",", ":"))
 
 
 def write_games(path: Path, games: list[Game]) -> None:
     with path.open("w", encoding="utf-8") as records:
         for game in games:
-            records.write(json.dumps(asdict(game), separators=(",", ":")) + "\n")
+            records.write(game_json(game) + "\n")
 
 
 def summarize_games(games: list[Game]) -> dict[str, int | float]:
@@ -53,12 +72,12 @@ def summarize_games(games: list[Game]) -> dict[str, int | float]:
 
 @dataclass(slots=True)
 class ActiveGame:
-    number: int
     root: SearchRoot
     opening_plies: int = 0
     records: list[tuple[bytes, int, tuple[int, ...]]] = field(default_factory=list)
+    source_round: int | None = None
 
-    def finish(self) -> Game:
+    def finish(self, final_source_round: int | None = None) -> Game:
         outcome = self.root.position.outcome
         winner = {"black": 1, "white": 2, "draw": None}[outcome]
         samples = [
@@ -68,94 +87,186 @@ class ActiveGame:
             )
             for stones, turn, visits in self.records
         ]
-        return Game(self.root.moves, outcome, samples, self.opening_plies)
+        return Game(self.root.moves, outcome, samples, self.opening_plies, self.source_round, final_source_round)
+
+
+def advance_games(mcts: Mcts, active: list[ActiveGame], simulations: int) -> None:
+    roots = [game.root for game in active]
+    for game, (move, visits) in zip(active, mcts.search(roots, simulations), strict=True):
+        position = game.root.position
+        game.records.append((position.stones, position.to_move, visits))
+        game.root.moves.append(move)
+    positions = mcts.rules.positions([(root.slot, root.moves) for root in roots])
+    for game, position in zip(active, positions, strict=True):
+        game.root.position = position
 
 
 def collect_games(
-    mcts: Mcts, seeds: list[int], simulations: int, parallel_games: int, deadline: float | None = None,
+    mcts: Mcts, seeds: list[int], simulations: int, deadline: float | None = None,
     openings: list[tuple[int, ...]] | None = None,
     stop: Event | None = None,
 ) -> list[Game]:
-    mcts.prepare_policy()
-    waiting = iter(enumerate(zip(seeds, openings if openings is not None else [()] * len(seeds), strict=True)))
-    active: dict[int, ActiveGame] = {}
+    mcts.prepare_inference()
+    requests = [(slot, list(opening)) for slot, opening in enumerate(
+        openings if openings is not None else [()] * len(seeds)
+    )]
+    active = [
+        ActiveGame(SearchRoot(slot, position, Random(seed), moves), len(moves))
+        for (slot, moves), seed, position in zip(requests, seeds, mcts.rules.positions(requests), strict=True)
+    ]
     finished: dict[int, Game] = {}
-
-    def refill(slots: range | list[int]) -> None:
-        assignments = list(zip(slots, waiting))
-        requests = [(slot, list(opening)) for slot, (_, (_, opening)) in assignments]
-        positions = mcts.rules.positions(requests)
-        for (_, (number, (seed, _))), (slot, moves), position in zip(assignments, requests, positions, strict=True):
-            active[slot] = ActiveGame(number, SearchRoot(slot, position, Random(seed), moves), len(moves))
-
-    refill(range(parallel_games))
     while active:
         if (stop is not None and stop.is_set()) or (deadline is not None and perf_counter() >= deadline):
             break
-        playing = list(active.values())
-        roots = [game.root for game in playing]
-        decisions = mcts.search(roots, simulations)
-        for game, (move, visits) in zip(playing, decisions, strict=True):
-            position = game.root.position
-            game.records.append((position.stones, position.to_move, visits))
-            game.root.moves.append(move)
-        positions = mcts.rules.positions([(root.slot, root.moves) for root in roots])
-        freed = []
-        for game, position in zip(playing, positions, strict=True):
-            game.root.position = position
-            if position.outcome != "live":
-                finished[game.number] = game.finish()
-                del active[game.root.slot]
-                freed.append(game.root.slot)
-        refill(freed)
+        advance_games(mcts, active, simulations)
+        unfinished = []
+        for game in active:
+            if game.root.position.outcome == "live":
+                unfinished.append(game)
+            else:
+                finished[game.root.slot] = game.finish()
+        active = unfinished
 
     return [finished[number] for number in sorted(finished)]
 
 
-def configure_worker(threads: int, stop: Event | None = None) -> None:
-    global _worker_stop
+class PublishedWeights:
+    """An exact, versioned CPU snapshot shared by all self-play workers."""
+
+    def __init__(self, version, policy, value) -> None:
+        self.version = version
+        self.policy = self._map(policy, lambda t: t.detach().cpu().clone().share_memory_())
+        self.value = self._map(value, lambda t: t.detach().cpu().clone().share_memory_())
+
+    @staticmethod
+    def _map(weights, fn):
+        return fn(weights) if isinstance(weights, torch.Tensor) else {k: fn(v) for k, v in weights.items()}
+
+    @staticmethod
+    def _copy(target, source) -> None:
+        if isinstance(target, torch.Tensor):
+            target.copy_(source)
+        else:
+            for key, tensor in target.items():
+                tensor.copy_(source[key])
+
+    def publish(self, index: int, policy, value) -> None:
+        policy = self._map(policy, lambda t: t.detach().cpu())
+        value = self._map(value, lambda t: t.detach().cpu())
+        with self.version.get_lock():
+            self._copy(self.policy, policy)
+            self._copy(self.value, value)
+            self.version.value = index
+
+    def read_after(self, previous: int):
+        with self.version.get_lock():
+            index = self.version.value
+            if index == previous:
+                return None
+            return index, self._map(self.policy, torch.clone), self._map(self.value, torch.clone)
+
+
+def configure_worker(threads: int, stop: Event | None = None, completed=None, published=None) -> None:
+    global _worker_stop, _completed_games, _published_weights
     _worker_stop = stop
+    _completed_games = completed
+    _published_weights = published
     torch.set_num_threads(threads)
     torch.set_num_interop_threads(1)
 
 
+def selfplay_weights(mcts: Mcts) -> bytes:
+    stream = BytesIO()
+    policy = mcts.policy.state_dict() if mcts.policy is not None else mcts.sparse_weights
+    torch.save((policy, mcts.value.state_dict()), stream)
+    return stream.getvalue()
+
+
+def inference_engine(rules: Rules, exploration: Exploration | None, policy_weights, value_weights) -> Mcts:
+    sparse = policy_weights if isinstance(policy_weights, torch.Tensor) else None
+    policy = policy_from_weights(policy_weights).eval() if sparse is None else None
+    return Mcts(rules, policy, value_from_weights(value_weights).eval(), exploration, sparse_weights=sparse)
+
+
 def play_shard(
     rules_lib: Path, exploration: Exploration | None, checkpoint: bytes,
-    seeds: list[int], simulations: int, slots: int, deadline: float | None,
+    seeds: list[int], simulations: int, deadline: float | None,
     openings: list[tuple[int, ...]] | None,
 ) -> tuple[list[Game], float]:
     started = process_time()
     policy_weights, value_weights = torch.load(BytesIO(checkpoint), map_location="cpu", weights_only=True)
-    sparse_weights = policy_weights if isinstance(policy_weights, torch.Tensor) else None
-    policy = policy_from_weights(policy_weights).eval() if sparse_weights is None else None
-    value = value_from_weights(value_weights).eval()
-    with Rules(rules_lib, slots) as rules:
+    with Rules(rules_lib, len(seeds)) as rules:
         games = collect_games(
-            Mcts(rules, policy, value, exploration, sparse_weights=sparse_weights),
-            seeds, simulations, slots, deadline, openings, _worker_stop,
+            inference_engine(rules, exploration, policy_weights, value_weights),
+            seeds, simulations, deadline, openings, _worker_stop,
         )
     return games, process_time() - started
 
 
+def stream_games(
+    rules_lib: Path, exploration: Exploration, initial_round: int, recovered_games: int,
+    worker: int, seed: int, simulations: int, opening_pool: list[tuple[int, ...]], fraction: float,
+) -> None:
+    assert _worker_stop is not None and _completed_games is not None and _published_weights is not None
+    rng = Random(f"{seed}:stream:{initial_round}:{recovered_games}:{worker}")
+    source = -1
+    started = process_time()
+    with Rules(rules_lib, STREAM_GAMES_PER_WORKER) as rules:
+        active: list[ActiveGame] = []
+        vacant = list(range(STREAM_GAMES_PER_WORKER))
+        while not _worker_stop.is_set():
+            fresh = _published_weights.read_after(source)
+            if fresh is not None:
+                source, policy, value = fresh
+                engine = inference_engine(rules, exploration, policy, value)
+                engine.prepare_inference()
+            if vacant:
+                requests = [
+                    (slot, list(rng.choice(opening_pool)) if opening_pool and rng.random() < fraction else [])
+                    for slot in vacant
+                ]
+                active.extend(
+                    ActiveGame(SearchRoot(slot, position, Random(rng.getrandbits(64)), path),
+                               len(path), source_round=source)
+                    for (slot, path), position in zip(requests, rules.positions(requests), strict=True)
+                )
+                active.sort(key=lambda game: game.root.slot)
+            advance_games(engine, active, simulations)
+            unfinished = []
+            vacant = []
+            for game in active:
+                if game.root.position.outcome == "live":
+                    unfinished.append(game)
+                    continue
+                finished = game.finish(source)
+                now = process_time()
+                message = (finished, now - started)
+                started = now
+                while not _worker_stop.is_set():
+                    try:
+                        _completed_games.put(message, timeout=0.25)
+                        break
+                    except Full:
+                        pass
+                vacant.append(game.root.slot)
+            active = unfinished
+
+
 def collect_parallel_games(
     executor: ProcessPoolExecutor, mcts: Mcts, rules_lib: Path,
-    seeds: list[int], simulations: int, slots: int, workers: int, deadline: float | None = None,
+    seeds: list[int], simulations: int, workers: int, deadline: float | None = None,
     openings: list[tuple[int, ...]] | None = None,
 ) -> tuple[list[Game], float]:
-    workers = min(workers, slots, len(seeds))
+    workers = min(workers, len(seeds))
     if workers == 0:
         return [], 0.0
-    stream = BytesIO()
-    policy_weights = mcts.policy.state_dict() if mcts.policy is not None else mcts.sparse_weights
-    torch.save((policy_weights, mcts.value.state_dict()), stream)
-    checkpoint = stream.getvalue()
+    checkpoint = selfplay_weights(mcts)
     jobs = []
     for worker in range(workers):
         start = worker * len(seeds) // workers
         stop = (worker + 1) * len(seeds) // workers
-        shard_slots = ((worker + 1) * slots // workers) - (worker * slots // workers)
         jobs.append(executor.submit(
-            play_shard, rules_lib, mcts.exploration, checkpoint, seeds[start:stop], simulations, shard_slots,
+            play_shard, rules_lib, mcts.exploration, checkpoint, seeds[start:stop], simulations,
             deadline, openings[start:stop] if openings is not None else None,
         ))
     games = []

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use wuziqi::board::{Board, CELL_COUNT, MoveError, Outcome, Player, SIZE, Square};
-use wuziqi::search::best_move_with_value;
+use wuziqi::search::SearchSession;
 use wuziqi::value::{DEFAULT_VALUE_PATH, ValueModel};
 
 const MOVE_TIME: Duration = Duration::from_millis(500);
@@ -72,6 +72,7 @@ fn play_game(
     mut output: impl Write,
 ) -> io::Result<()> {
     let mut board = Board::default();
+    let mut search = SearchSession::new(model);
     let mut line = String::new();
     let color = if human == Player::Black {
         "黑（X）"
@@ -117,7 +118,8 @@ fn play_game(
                 }
             }
         } else {
-            let result = best_move_with_value(&board, model, CELL_COUNT as u8, MOVE_TIME)
+            let result = search
+                .best_move(&board, CELL_COUNT as u8, MOVE_TIME)
                 .expect("a live board has a legal move");
             board
                 .play(result.best_move)

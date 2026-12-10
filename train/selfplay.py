@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import asdict
 import json
 from math import isfinite
 from multiprocessing import get_context
@@ -11,28 +12,30 @@ from pathlib import Path
 from random import Random
 from statistics import mean
 from tempfile import TemporaryDirectory
-from time import perf_counter, process_time, thread_time
+from time import perf_counter, process_time
 
 import torch
 from torch.nn import functional as F
 
 from .mcts import Mcts
-from .policy import ConvolutionPolicy, PolicyNetwork, SplitPolicyNetwork, policy_planes
+from .policy import ConvolutionPolicy, DilatedPolicyNetwork, PolicyNetwork, SplitPolicyNetwork, policy_planes
 from .replay import Replay, Sample, read_samples
 from .rules import CELL_COUNT, SIZE, Rules
 from .run_config import EarlyStopConfig, RunConfig
 from .selfplay_games import (
-    Game, collect_games, collect_parallel_games, configure_worker, summarize_games, write_games,
+    STREAM_GAMES_PER_WORKER, Game, PublishedWeights, collect_games, collect_parallel_games,
+    configure_worker, stream_games, summarize_games, write_games,
 )
 from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .sparse_policy import SparsePolicyNetwork
 from .value import (
-    CenteredValueNetwork, D4ValueNetwork, PointValueNetwork, RegionalValueNetwork, ThreatValueNetwork, ValueNetwork,
+    CenteredValueNetwork, D4ValueNetwork, MotifValueNetwork, PointValueNetwork, RegionalValueNetwork,
+    ThreatValueNetwork, ValueNetwork,
     export_value, load_value,
 )
 
 PolicyModel = ConvolutionPolicy | SparsePolicyNetwork
-RoundMetrics = dict[str, str | int | float | None]
+RoundMetrics = dict[str, str | int | float | None | dict[str, float | None]]
 
 
 class TrainingPlateau:
@@ -81,7 +84,7 @@ def batch_losses(
     visits = torch.tensor([s.visits for s in batch], dtype=torch.float32)
     target_policy = visits / visits.sum(dim=1, keepdim=True)
     wdl = torch.tensor([s.wdl for s in batch])
-    device = value.embedding.weight.device
+    device = value.accumulator_bias.device
 
     legal = legal.to(device)
     target_policy = target_policy.to(device)
@@ -91,7 +94,7 @@ def batch_losses(
         logits = policy(stones, turns, rules)
     else:
         planes = policy_planes(stones, turns).to(device)
-        if isinstance(policy, SplitPolicyNetwork):
+        if isinstance(policy, (DilatedPolicyNetwork, SplitPolicyNetwork)):
             planes = planes.reshape(-1, 2, SIZE, SIZE).contiguous(memory_format=torch.channels_last)
         logits = policy(planes)
     move_loss = F.cross_entropy(
@@ -162,9 +165,11 @@ def round_seeds(config: RunConfig, index: int) -> tuple[Random, list[int]]:
 
 def validation_samples(
     path: Path, gather_games: Callable[..., tuple[list[Game], float]],
-    config: RunConfig, parallel_games: int, has_history: bool,
+    config: RunConfig, has_history: bool,
     opening_pool: list[tuple[int, ...]],
 ) -> list[Sample]:
+    if config.validation_games == 0:
+        return []
     if not path.is_file():
         if has_history:
             raise FileNotFoundError(f"fixed validation set is missing: {path}")
@@ -174,7 +179,7 @@ def validation_samples(
         openings = select_openings(
             opening_pool, config.opening_fraction, len(seeds), Random(f"{config.seed}:validation:openings"),
         )
-        games, _ = gather_games(seeds, parallel_games, openings=openings)
+        games, _ = gather_games(seeds, openings=openings)
         with TemporaryDirectory(dir=path.parent) as temporary:
             staged = Path(temporary) / path.name
             write_games(staged, games)
@@ -248,7 +253,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         for folder in config.output.glob("round-*")
         if folder.is_dir() and folder.name[6:].isascii() and folder.name[6:].isdigit()
     )
-    has_pending = any((config.output / "pending").glob("round-*/metadata.json"))
+    has_pending = any((config.output / "pending").glob("round-*/games.jsonl"))
     if (completed or has_pending) and not config.resume:
         parser.error("output already has training data; set resume = true or use a fresh output directory")
     if has_pending and not config.async_selfplay:
@@ -277,13 +282,18 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             print_stop(progress, latest_round)
             return
 
-    parallel_games = min(config.parallel_games, max(config.games, config.validation_games))
+    max_games = max(config.games, config.validation_games)
+    workers = config.selfplay_workers if config.async_selfplay else min(config.selfplay_workers, max_games)
+    use_pool = workers > 1 or config.async_selfplay
+    coordinator_slots = workers if use_pool else max_games
 
     torch.set_num_threads(config.torch_threads)
     torch.manual_seed(config.seed)
     # Keep the original seed-to-Value initialization across Policy choices.
     policy = PolicyNetwork()
-    if config.d4_value:
+    if config.motif_value:
+        value = MotifValueNetwork()
+    elif config.d4_value:
         value = D4ValueNetwork()
     elif config.point_value:
         value = PointValueNetwork()
@@ -297,6 +307,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         value = ValueNetwork()
     if config.policy == "cnn32":
         policy = PolicyNetwork(channels=32)
+    elif config.policy == "cnn_dilated48x8":
+        policy = DilatedPolicyNetwork()
     elif config.policy in ("cnn_root128", "cnn_d4_root128"):
         policy = SplitPolicyNetwork(d4=config.policy == "cnn_d4_root128")
     elif config.policy != "cnn":
@@ -305,7 +317,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         try:
             initial = torch.load(config.init_checkpoint, map_location="cpu", weights_only=True)
             policy.load_state_dict(initial["policy"])
-            if isinstance(value, D4ValueNetwork) and "d4_invariant" not in initial["value"]:
+            if type(value) is D4ValueNetwork and "d4_invariant" not in initial["value"]:
                 value.initialize_centered(initial["value"])
             else:
                 value.load_state_dict(initial["value"])
@@ -323,7 +335,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             torch.cuda.set_per_process_memory_fraction(limit / total)
         inference_policy = deepcopy(policy).eval()
         inference_value = deepcopy(value).eval()
-        if isinstance(policy, SplitPolicyNetwork):
+        if isinstance(policy, (DilatedPolicyNetwork, SplitPolicyNetwork)):
             policy.to(device="cuda", memory_format=torch.channels_last)
         else:
             policy.to("cuda")
@@ -366,9 +378,9 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
     elif isinstance(policy, SparsePolicyNetwork) and config.sparse_policy_init is not None:
         policy.load(config.sparse_policy_init)
 
-    with Rules(config.rules_lib, parallel_games) as rules, ExitStack() as stack:
-        for start in range(0, len(opening_pool), parallel_games):
-            requests = [(i, list(path)) for i, path in enumerate(opening_pool[start:start + parallel_games])]
+    with Rules(config.rules_lib, coordinator_slots) as rules, ExitStack() as stack:
+        for start in range(0, len(opening_pool), coordinator_slots):
+            requests = [(i, list(path)) for i, path in enumerate(opening_pool[start:start + coordinator_slots])]
             if any(position.outcome != "live" for position in rules.positions(requests)):
                 parser.error("opening_pool contains a terminal board")
         sparse = isinstance(inference_policy, SparsePolicyNetwork)
@@ -379,40 +391,48 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             rules, None if sparse else inference_policy, inference_value, config.exploration,
             sparse_weights=inference_policy.weights.detach() if sparse else None,
         )
-        workers = min(config.selfplay_workers, parallel_games)
         worker_threads = config.selfplay_worker_threads if workers > 1 else config.torch_threads
         context = get_context("spawn")
         stop = context.Event() if config.async_selfplay else None
+        inbox = context.Queue(maxsize=2 * workers) if config.async_selfplay else None
+        if inbox is not None:
+            stack.callback(inbox.close)
+        published = None
+        if config.async_selfplay:
+            seed_policy = inference_policy.weights if sparse else inference_policy.state_dict()
+            published = PublishedWeights(
+                context.Value("q", previous_round), seed_policy, inference_value.state_dict(),
+            )
         executor = stack.enter_context(ProcessPoolExecutor(
             max_workers=workers, mp_context=context,
-            initializer=configure_worker, initargs=(worker_threads, stop),
-        )) if workers > 1 or config.async_selfplay else None
+            initializer=configure_worker, initargs=(worker_threads, stop, inbox, published),
+        )) if use_pool else None
 
         def gather_games(
-            seeds: list[int], slots: int, deadline: float | None = None,
+            seeds: list[int], deadline: float | None = None,
             openings: list[tuple[int, ...]] | None = None,
         ) -> tuple[list[Game], float]:
             if executor is None:
-                return collect_games(mcts, seeds, config.simulations, slots, deadline, openings), 0.0
+                return collect_games(mcts, seeds, config.simulations, deadline, openings), 0.0
             return collect_parallel_games(
-                executor, mcts, config.rules_lib, seeds, config.simulations, slots, workers, deadline, openings,
+                executor, mcts, config.rules_lib, seeds, config.simulations, workers, deadline, openings,
             )
 
         policy.eval()
         value.eval()
         if executor is not None:
             warmup_rng = Random(f"{config.seed}:worker-warmup")
-            warmup_seeds = [warmup_rng.getrandbits(64) for _ in range(parallel_games)]
+            warmup_seeds = [warmup_rng.getrandbits(64) for _ in range(workers)]
             started = perf_counter()
             collect_parallel_games(
                 executor, mcts, config.rules_lib, warmup_seeds,
-                min(config.simulations, 8), parallel_games, workers,
+                min(config.simulations, 8), workers,
                 openings=select_openings(opening_pool, config.opening_fraction, len(warmup_seeds),
                                          Random(f"{config.seed}:warmup:openings")),
             )
             print(f"已预热 {workers} 个自博弈进程 | {perf_counter() - started:.1f} 秒", flush=True)
         held_out = validation_samples(
-            config.output / "validation.jsonl", gather_games, config, parallel_games,
+            config.output / "validation.jsonl", gather_games, config,
             any("validation_loss" in metrics for _, _, metrics in completed),
             opening_pool,
         )
@@ -420,52 +440,27 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         budget_start = perf_counter()
         deadline = None if not timed else budget_start + config.max_training_seconds
         reserve = 5.0
-        active = min(parallel_games, config.games)
-        active_workers = min(workers, active)
+        active_workers = workers if config.async_selfplay else min(workers, config.games)
+        per_worker, extra = (STREAM_GAMES_PER_WORKER, 0) if config.async_selfplay else divmod(config.games, active_workers)
+        workload = f"{per_worker}–{per_worker + 1}" if extra else str(per_worker)
         pipeline = None
         if config.async_selfplay:
-            assert executor is not None and stop is not None
-            producer_policy = deepcopy(inference_policy).eval()
-            producer_value = deepcopy(inference_value).eval()
-            loaded_source = previous_round
-
-            def collect_pending(round_index: int, source: int) -> tuple[list[Game], float, float]:
-                nonlocal loaded_source
-                if source != loaded_source:
-                    checkpoint = config.output / f"round-{source:03d}"
-                    if isinstance(producer_policy, SparsePolicyNetwork):
-                        producer_policy.load(checkpoint / "policy.pt")
-                    else:
-                        producer_policy.load_state_dict(torch.load(
-                            checkpoint / "policy.pt", map_location="cpu", weights_only=True,
-                        ))
-                    load_value(checkpoint / "value.pt", producer_value)
-                    loaded_source = source
-                _, seeds = round_seeds(config, round_index)
-                openings = select_openings(
-                    opening_pool, config.opening_fraction, len(seeds),
-                    Random(f"{config.seed}:openings:{round_index}"),
-                )
-                started, cpu_started = perf_counter(), thread_time()
-                with Rules(config.rules_lib, 1) as producer_rules:
-                    producer = Mcts(
-                        producer_rules, None if sparse else producer_policy, producer_value,
-                        config.exploration,
-                        sparse_weights=producer_policy.weights.detach() if sparse else None,
-                    )
-                    matches, child_cpu = collect_parallel_games(
-                        executor, producer, config.rules_lib, seeds, config.simulations,
-                        active, workers, openings=openings,
-                    )
-                seconds = perf_counter() - started
-                if len(matches) != config.games and not stop.is_set():
-                    raise RuntimeError(f"incomplete self-play batch {round_index}: {len(matches)} games")
-                return matches, seconds, (thread_time() - cpu_started + child_cpu) / seconds
-
-            print("流水线自博弈已启用 | 两个待训练棋谱槽位", flush=True)
+            assert executor is not None and stop is not None and inbox is not None
+            actors = []
             pipeline = stack.enter_context(SelfplayPipeline(
-                config.output, previous_round, stop, config.max_rounds, collect_pending,
+                config.output, previous_round, stop, config.games, replay, inbox, actors,
             ))
+            recovered_games = pipeline.games_received()
+            for worker in range(workers):
+                actors.append(executor.submit(
+                    stream_games, config.rules_lib, config.exploration, previous_round, recovered_games, worker,
+                    config.seed, config.simulations, opening_pool, config.opening_fraction,
+                ))
+            print(
+                f"持续自博弈 | {workers} 个进程，每进程 {STREAM_GAMES_PER_WORKER} 盘 | "
+                f"每收到 {config.games:,} 局触发训练",
+                flush=True,
+            )
         while (timed or config.async_selfplay or not progress.stopped) and (
             config.max_rounds is None or index < config.max_rounds
         ):
@@ -473,18 +468,19 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             if game_deadline is not None and perf_counter() >= game_deadline:
                 break
             index += 1
-            rng, seeds = round_seeds(config, index)
+            rng = Random(f"{config.seed}:{index}")
             print(
                 f"第 {index:03d} 轮开始 | {config.games} 局 | "
-                f"同批最多 {active} 盘 · {active_workers} 个自博弈进程",
+                f"{active_workers} 个自博弈进程，每进程 {workload} 局",
                 flush=True,
             )
             if pipeline is None:
+                rng, seeds = round_seeds(config, index)
                 started, cpu_started = perf_counter(), process_time()
                 openings = select_openings(
                     opening_pool, config.opening_fraction, len(seeds), Random(f"{config.seed}:openings:{index}"),
                 )
-                games, child_cpu = gather_games(seeds, active, game_deadline, openings)
+                games, child_cpu = gather_games(seeds, game_deadline, openings)
                 if not games:
                     break
                 seconds = perf_counter() - started
@@ -492,13 +488,12 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                               "selfplay_seconds": seconds,
                               "selfplay_cpu_cores": (process_time() - cpu_started + child_cpu) / seconds}
                 records = games
-                samples = (sample for game in games for sample in game.samples)
+                replay.extend(sample for game in games for sample in game.samples)
             else:
                 records, game_stats = pipeline.get(index)
-                samples = read_samples(records)
+                games_before_update = pipeline.games_received()
             updates_started = perf_counter()
             new_positions = int(game_stats["positions"])
-            replay.extend(samples)
 
             policy.train()
             value.train()
@@ -510,7 +505,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             for _ in range(steps):
                 if deadline is not None and perf_counter() >= deadline - 1:
                     break
-                batch = [replay.sample(rng) for _ in range(config.batch_size)]
+                batch = replay.sample_batch(rng, config.batch_size)
                 losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch, rules))
             if not losses:
                 break
@@ -521,10 +516,6 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             training_loss = move_loss + value_loss
             if index >= config.early_stop_start_round:
                 progress.observe(index, training_loss)
-            val_policy, val_value = validate(policy, value, held_out, config.batch_size, rules)
-            validation_loss = val_policy + val_value
-            if not isfinite(validation_loss):
-                raise RuntimeError(f"non-finite validation loss: {validation_loss}")
             metrics = {
                 **game_stats,
                 "policy_kind": config.policy,
@@ -536,13 +527,15 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 "optimizer_seconds": optimizer_seconds,
                 "replay_positions": len(replay),
                 "replay_capacity": config.replay_capacity,
-                "parallel_games": active,
+                "games_per_worker_min": per_worker,
+                "games_per_worker_max": per_worker + bool(extra),
                 "torch_threads": config.torch_threads,
                 "selfplay_workers": active_workers,
                 "selfplay_threads_per_worker": worker_threads,
                 "seed": config.seed,
                 "simulations_per_move": config.simulations,
                 "search_budget": "fixed",
+                "exploration_parameters": asdict(config.exploration),
                 "dirichlet_fraction": config.exploration.dirichlet_fraction,
                 "exploration": "katagomo",
                 "temperature": config.exploration.temperature,
@@ -562,16 +555,28 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 "training_loss_best": progress.best,
                 "training_loss_best_round": progress.best_round,
                 "training_loss_stale_rounds": progress.stale_rounds,
-                "validation_positions": len(held_out),
-                "validation_policy_loss": val_policy,
-                "validation_value_loss": val_value,
-                "validation_loss": validation_loss,
             }
+            if pipeline is not None:
+                metrics["selfplay_during_update_games"] = pipeline.games_received() - games_before_update
+            if held_out:
+                val_policy, val_value = validate(policy, value, held_out, config.batch_size, rules)
+                validation_loss = val_policy + val_value
+                if not isfinite(validation_loss):
+                    raise RuntimeError(f"non-finite validation loss: {validation_loss}")
+                metrics.update(
+                    validation_positions=len(held_out),
+                    validation_policy_loss=val_policy,
+                    validation_value_loss=val_value,
+                    validation_loss=validation_loss,
+                )
             output = config.output / f"round-{index:03d}"
             budget = (budget_start, deadline) if deadline is not None else None
             if not save_round(output, records, metrics, policy, value, policy_optimizer, value_optimizer, budget):
                 break
             if pipeline is not None:
+                assert published is not None
+                next_policy = policy.weights if sparse else policy.state_dict()
+                published.publish(index, next_policy, value.state_dict())
                 pipeline.committed(index)
             elif config.training_device == "cuda":
                 inference_policy.load_state_dict(policy.state_dict())
@@ -595,10 +600,18 @@ def print_round_summary(
     output: Path, metrics: RoundMetrics, progress: TrainingPlateau
 ) -> None:
     budget_elapsed = metrics.get("budget_elapsed_seconds")
-    progress_text = (
-        f"  训练计时 {budget_elapsed:.1f} 秒" if budget_elapsed is not None
-        else "  流水线继续自博弈" if metrics.get("async_selfplay") else progress.summary()
-    )
+    status = []
+    if "validation_loss" in metrics:
+        status.append(f"  验证 loss {metrics['validation_loss']:.4f}\n")
+    if metrics.get("continuous_selfplay"):
+        status.append(
+            f"  参数更新期间新完成 {metrics['selfplay_during_update_games']:,} 局 | "
+            f"本批使用第 {metrics['source_round']:03d}–{metrics['latest_source_round']:03d} 轮权重\n"
+        )
+    if budget_elapsed is not None:
+        status.append(f"  训练计时 {budget_elapsed:.1f} 秒\n")
+    elif not metrics.get("async_selfplay"):
+        status.append(progress.summary() + "\n")
     print(
         f"{output.name} 完成 | {metrics['games']:,} 局 | "
         f"黑胜 {metrics['black_wins']:,} · 白胜 {metrics['white_wins']:,} · 和 {metrics['draws']:,}\n"
@@ -610,8 +623,7 @@ def print_round_summary(
         f"CPU {metrics['selfplay_cpu_cores']:.1f} 核当量\n"
         f"  训练 loss | Policy {metrics['policy_loss']:.4f} · Value {metrics['value_loss']:.4f}"
         f" | {metrics['training_device']} 更新 {metrics['optimizer_seconds']:.1f} 秒\n"
-        f"  验证 loss {metrics['validation_loss']:.4f}\n"
-        f"{progress_text}\n"
+        f"{''.join(status)}"
         f"  已保存 {output}",
         flush=True,
     )

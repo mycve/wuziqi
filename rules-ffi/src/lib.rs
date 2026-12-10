@@ -13,9 +13,9 @@ use wuziqi::search::{
 };
 use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes};
 
-use puct::{Evaluation, PlayWeights, Tree, VisitRow};
+use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 10;
+const ABI_VERSION: u32 = 12;
 const INVALID_PATH: u8 = 255;
 
 /// Try sampled moves in order, using a shared tactical budget. Input and output
@@ -225,6 +225,18 @@ impl Slot {
 struct Pending {
     tree: usize,
     cells: [u8; CELL_COUNT],
+    candidates: Option<Vec<u8>>,
+}
+
+fn tactical_candidates(slot: &Slot) -> Option<Vec<u8>> {
+    slot.value_threats
+        .as_ref()?
+        .tactical_candidates(slot.board.to_move())
+        .map(|moves| {
+            moves
+                .map(|square| (square.row() * SIZE + square.col()) as u8)
+                .collect()
+        })
 }
 
 pub struct Rules {
@@ -390,21 +402,25 @@ fn set_path(
 }
 
 /// Start one independent root per requested slot. Each evaluation contains the
-/// row-major priors followed by WDL probabilities.
+/// row-major priors followed by WDL probabilities. A null parameter pointer
+/// selects the default search parameters.
 ///
 /// # Safety
 /// The handle must be live and exclusive. Both input arrays must hold `count` records.
+/// A non-null parameter pointer must reference one readable record.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wuziqi_search_start(
     handle: *mut Rules,
     roots: *const RulePath,
     evaluations: *const Evaluation,
     count: u32,
+    parameters: *const SearchParameters,
 ) -> bool {
     if handle.is_null() || roots.is_null() || evaluations.is_null() || count == 0 {
         return false;
     }
     let rules = unsafe { &mut *handle };
+    let parameters = unsafe { parameters.as_ref() }.copied().unwrap_or_default();
     let count = count as usize;
     if count > rules.boards.len() {
         return false;
@@ -427,9 +443,17 @@ pub unsafe extern "C" fn wuziqi_search_start(
         {
             return false;
         }
-        rules
-            .trees
-            .push(Tree::new(slot_index, moves, &slot.board.cells(), eval));
+        slot.value_threats
+            .get_or_insert_with(|| Box::new(ThreatTable::new(&slot.board)));
+        let candidates = tactical_candidates(slot);
+        rules.trees.push(Tree::new(
+            slot_index,
+            moves,
+            &slot.board.cells(),
+            eval,
+            candidates.as_deref(),
+            parameters,
+        ));
     }
     true
 }
@@ -499,6 +523,7 @@ pub unsafe extern "C" fn wuziqi_search_select(
             let pending = Pending {
                 tree: index,
                 cells: position.cells,
+                candidates: tactical_candidates(slot),
             };
             output[rules.pending.len()].write(position);
             rules.pending.push(pending);
@@ -533,7 +558,7 @@ pub unsafe extern "C" fn wuziqi_search_submit(
     }
     let evaluations = unsafe { slice::from_raw_parts(evaluations, count) };
     for (leaf, eval) in rules.pending.drain(..).zip(evaluations) {
-        rules.trees[leaf.tree].expand(&leaf.cells, eval);
+        rules.trees[leaf.tree].expand(&leaf.cells, eval, leaf.candidates.as_deref());
     }
     true
 }
@@ -637,12 +662,36 @@ mod tests {
                 handle,
                 paths.as_ptr(),
                 evaluations.as_ptr(),
-                3
+                3,
+                ptr::null(),
             ));
             assert!(wuziqi_search_root_tactics(handle, output.as_mut_ptr(), 3));
             wuziqi_rules_destroy(handle);
         }
         assert_eq!(output, [4, INVALID_PATH, 4]);
+    }
+
+    #[test]
+    fn sixth_move_search_ignores_a_prior_that_misses_both_defenses() {
+        let handle = wuziqi_rules_create(1);
+        let root = path(0, &[83, 0, 84, 12, 85]);
+        let mut evaluation = [0.0; puct::WIDTH];
+        evaluation[1] = 1.0;
+        let mut leaf = MaybeUninit::uninit();
+        unsafe {
+            assert!(wuziqi_search_start(
+                handle,
+                &root,
+                &evaluation,
+                1,
+                ptr::null()
+            ));
+            assert_eq!(wuziqi_search_select(handle, &mut leaf, 1), 1);
+            let cells = leaf.assume_init().cells;
+            wuziqi_rules_destroy(handle);
+            assert!(cells[82] == 2 || cells[86] == 2);
+            assert_eq!(cells[1], 0);
+        }
     }
 
     #[test]

@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="在浏览器里与 Rust 五子棋引擎对弈">
   <title>五子棋</title>
-  <link rel="stylesheet" href="/style.css?v=3">
-  <script src="/game.js?v=3" defer></script>
+  <link rel="stylesheet" href="/style.css?v=4">
+  <script src="/game.js?v=4" defer></script>
 </head>
 <body>
   <main class="page">
@@ -43,27 +43,35 @@
               <h2 id="status-text">连接引擎中</h2>
             </div>
           </div>
-          <dl class="players">
+          <dl id="players" class="players">
             <div><dt><span id="human-swatch" class="swatch black" aria-hidden="true"></span>你</dt><dd id="human-color">执黑</dd></div>
             <div><dt><span id="engine-swatch" class="swatch white" aria-hidden="true"></span>电脑</dt><dd id="engine-color">执白</dd></div>
           </dl>
         </section>
 
         <section class="control-panel" aria-label="对局设置">
-          <fieldset>
+          <fieldset id="side-picker">
             <legend>新局执棋</legend>
             <div class="segmented">
               <label><input type="radio" name="human" value="black" checked><span>执黑先手</span></label>
               <label><input type="radio" name="human" value="white"><span>执白后手</span></label>
             </div>
           </fieldset>
-          <label class="time-setting" for="move-time">
+          <label class="time-setting" id="move-time-setting" for="move-time">
             <span>电脑每手限时</span>
             <span class="time-field"><input id="move-time" type="number" step="1" required><span>毫秒</span></span>
+          </label>
+          <label class="time-setting" for="search-threads">
+            <span>搜索线程</span>
+            <span class="time-field"><input id="search-threads" type="number" min="1" step="1" required><span>线程</span></span>
           </label>
           <div class="actions">
             <button id="restart" type="button" class="primary">新一局</button>
             <button id="undo" type="button" class="secondary" disabled>悔棋</button>
+          </div>
+          <div class="actions">
+            <button id="analysis-mode" type="button" class="secondary" aria-pressed="false">分析模式</button>
+            <button id="analyze" type="button" class="secondary" hidden>暂停分析</button>
           </div>
           <p id="error" class="error" role="alert" hidden></p>
         </section>
@@ -80,18 +88,20 @@
           </div>
         </section>
 
-        <section class="search-panel" aria-label="最近一次电脑搜索">
+        <section class="search-panel" aria-labelledby="search-title">
           <div class="search-heading">
-            <h2>电脑搜索</h2>
+            <h2 id="search-title">电脑搜索</h2>
             <span id="active-engine"></span>
           </div>
           <dl class="search-data">
-            <div><dt>落子</dt><dd id="reply-cell">—</dd></div>
+            <div><dt id="reply-cell-label">落子</dt><dd id="reply-cell">—</dd></div>
             <div><dt>深度</dt><dd id="reply-depth">—</dd></div>
             <div><dt>节点</dt><dd id="reply-nodes">—</dd></div>
             <div class="search-detail"><dt>实际用时</dt><dd id="reply-time">—</dd></div>
-            <div class="search-detail"><dt>用时预算</dt><dd id="reply-budget">—</dd></div>
+            <div class="search-detail" id="reply-budget-row"><dt>用时预算</dt><dd id="reply-budget">—</dd></div>
             <div class="search-detail"><dt title="每秒搜索节点数">NPS</dt><dd id="reply-nps">—</dd></div>
+            <div class="search-detail"><dt>搜索线程</dt><dd id="reply-threads">—</dd></div>
+            <div class="search-detail" id="analysis-score" hidden><dt>搜索黑方得分率</dt><dd id="reply-score">—</dd></div>
           </dl>
         </section>
       </aside>

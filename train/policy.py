@@ -88,17 +88,27 @@ class PolicyNetwork(ConvPolicy):
 
 
 class PolicyResidualBlock(nn.Module):
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, *, dilation: int = 1) -> None:
         super().__init__()
         bottleneck = channels // 2
         self.conv = nn.Sequential(
             nn.Conv2d(channels, bottleneck, 1), nn.ReLU(),
-            nn.Conv2d(bottleneck, bottleneck, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(bottleneck, bottleneck, 3, padding=dilation, dilation=dilation), nn.ReLU(),
             nn.Conv2d(bottleneck, channels, 1),
         )
 
     def forward(self, planes: torch.Tensor) -> torch.Tensor:
         return (planes + self.conv(planes)).relu()
+
+
+class DilatedPolicyNetwork(ConvPolicy):
+    def __init__(self) -> None:
+        channels = 48
+        trunk = nn.Sequential(
+            nn.Conv2d(2, channels, 3, padding=1), nn.ReLU(),
+            *(PolicyResidualBlock(channels, dilation=1 + index % 2) for index in range(8)),
+        )
+        super().__init__(trunk, channels)
 
 
 class PolicyBoardContext(nn.Module):
@@ -145,12 +155,16 @@ class SplitPolicyNetwork(nn.Module):
         return self.leaf.cpu_inference()
 
 
-ConvolutionPolicy = PolicyNetwork | SplitPolicyNetwork
+ConvolutionPolicy = ConvPolicy | SplitPolicyNetwork
 
 
 def policy_from_weights(weights: Mapping[str, torch.Tensor]) -> ConvolutionPolicy:
     if "root.moves.weight" in weights:
         policy = SplitPolicyNetwork(d4="root.trunk.0.parametrizations.weight.original" in weights)
+        policy.load_state_dict(weights)
+        return policy
+    if "trunk.9.conv.4.weight" in weights:
+        policy = DilatedPolicyNetwork()
         policy.load_state_dict(weights)
         return policy
     return PolicyNetwork.from_weights(weights)

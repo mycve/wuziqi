@@ -2,11 +2,40 @@ use std::cmp::Ordering;
 
 use wuziqi::board::{CELL_COUNT, Outcome, Player};
 
-const CPUCT: f64 = 1.5;
 pub(crate) const WIDTH: usize = CELL_COUNT + 3;
 pub type Evaluation = [f64; WIDTH];
 pub type PlayWeights = [f64; CELL_COUNT];
 type Rank = (i32, i32, f64, f64);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SearchParameters {
+    pub(crate) cpuct: f64,
+    pub(crate) cpuct_log: f64,
+    pub(crate) cpuct_base: f64,
+    pub(crate) cpuct_visit_offset: f64,
+    pub(crate) fpu_reduction: f64,
+    pub(crate) root_fpu_reduction: f64,
+}
+
+impl Default for SearchParameters {
+    fn default() -> Self {
+        Self {
+            cpuct: 1.5,
+            cpuct_log: 0.0,
+            cpuct_base: 500.0,
+            cpuct_visit_offset: 0.0,
+            fpu_reduction: -1.0,
+            root_fpu_reduction: -1.0,
+        }
+    }
+}
+
+impl SearchParameters {
+    fn tracks_fpu(self) -> bool {
+        self.fpu_reduction >= 0.0 || self.root_fpu_reduction >= 0.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Estimate {
@@ -115,29 +144,41 @@ impl Edge {
 #[derive(Default)]
 struct Node {
     terminal: Option<Estimate>,
-    unvisited_outcome: f64,
+    network_outcome: f64,
+    child_outcome_sum: f64,
+    visited_policy_mass: f64,
     unvisited: Vec<(u8, f64)>,
     edges: Vec<Edge>,
     visits: u32,
 }
 
 impl Node {
-    fn live(cells: &[u8; CELL_COUNT], evaluation: &Evaluation) -> Self {
-        let unvisited = cells
+    fn live(cells: &[u8; CELL_COUNT], evaluation: &Evaluation, candidates: Option<&[u8]>) -> Self {
+        let mut unvisited: Vec<_> = cells
             .iter()
             .zip(evaluation)
             .enumerate()
-            .filter_map(|(action, (&cell, &prior))| (cell == 0).then_some((action as u8, prior)))
+            .filter_map(|(action, (&cell, &prior))| {
+                let action = action as u8;
+                (cell == 0 && candidates.is_none_or(|legal| legal.contains(&action)))
+                    .then_some((action, prior))
+            })
             .collect();
+        if candidates.is_some() {
+            let sum: f64 = unvisited.iter().map(|(_, weight)| *weight).sum();
+            let uniform = 1.0 / unvisited.len() as f64;
+            for (_, weight) in &mut unvisited {
+                *weight = if sum > 0.0 { *weight / sum } else { uniform };
+            }
+        }
         Self {
-            // In losing positions, an unexplored move should not start with a draw estimate.
-            unvisited_outcome: (evaluation[CELL_COUNT] - evaluation[CELL_COUNT + 2]).min(0.0),
+            network_outcome: evaluation[CELL_COUNT] - evaluation[CELL_COUNT + 2],
             unvisited,
             ..Self::default()
         }
     }
 
-    fn choose_edge(&mut self) -> usize {
+    fn choose_edge(&mut self, parameters: SearchParameters, root: bool) -> usize {
         if self.visits == 0 {
             // Pop the largest prior first, using row-major order to break equal priors.
             self.unvisited.sort_unstable_by(|a, b| {
@@ -146,15 +187,36 @@ impl Node {
                     .then(b.0.cmp(&a.0))
             });
         }
-        let exploration = CPUCT * f64::from(self.visits.max(1)).sqrt();
+        let visits = f64::from(self.visits);
+        let mut cpuct = parameters.cpuct;
+        if parameters.cpuct_log != 0.0 {
+            cpuct += parameters.cpuct_log * (visits / parameters.cpuct_base).ln_1p();
+        }
+        let visits_for_exploration = if parameters.cpuct_visit_offset == 0.0 {
+            visits.max(1.0)
+        } else {
+            visits + parameters.cpuct_visit_offset
+        };
+        let exploration = cpuct * visits_for_exploration.sqrt();
+        let reduction = if root {
+            parameters.root_fpu_reduction
+        } else {
+            parameters.fpu_reduction
+        };
+        let unvisited_outcome = if reduction >= 0.0 {
+            let parent = (self.network_outcome + self.child_outcome_sum) / (1.0 + visits);
+            parent - reduction * self.visited_policy_mass.sqrt()
+        } else {
+            self.network_outcome.min(0.0)
+        };
         self.visits += 1;
         let mut best_index = None;
         let mut best = self.unvisited.last().map(|&(action, prior)| {
             let bonus = exploration * prior;
             (
                 (
-                    bucket(self.unvisited_outcome + bonus),
-                    bucket(self.unvisited_outcome),
+                    bucket(unvisited_outcome + bonus),
+                    bucket(unvisited_outcome),
                     0.0,
                     bonus,
                 ),
@@ -174,6 +236,9 @@ impl Node {
             return index;
         }
         let (action, prior) = self.unvisited.pop().expect("live node has a legal edge");
+        if reduction >= 0.0 {
+            self.visited_policy_mass += prior;
+        }
         let index = self.edges.len();
         self.edges.push(Edge::new(action, prior));
         index
@@ -188,6 +253,7 @@ pub struct VisitRow {
 
 pub(crate) struct Tree {
     pub(crate) slot: usize,
+    parameters: SearchParameters,
     root_len: usize,
     path: Vec<u8>,
     nodes: Vec<Node>,
@@ -201,14 +267,17 @@ impl Tree {
         moves: &[u8],
         cells: &[u8; CELL_COUNT],
         evaluation: &Evaluation,
+        candidates: Option<&[u8]>,
+        parameters: SearchParameters,
     ) -> Self {
         let mut path = Vec::with_capacity(CELL_COUNT);
         path.extend_from_slice(moves);
         Self {
             slot,
+            parameters,
             root_len: moves.len(),
             path,
-            nodes: vec![Node::live(cells, evaluation)],
+            nodes: vec![Node::live(cells, evaluation, candidates)],
             trail: Vec::new(),
             root_outcome_squares: [0.0; CELL_COUNT],
         }
@@ -225,7 +294,7 @@ impl Tree {
                 self.backup(terminal);
                 return None;
             }
-            let selected = node.choose_edge();
+            let selected = node.choose_edge(self.parameters, index == 0);
             let edge = &node.edges[selected];
             self.trail.push((index, selected));
             self.path.push(edge.action);
@@ -236,9 +305,14 @@ impl Tree {
         }
     }
 
-    pub(crate) fn expand(&mut self, cells: &[u8; CELL_COUNT], evaluation: &Evaluation) {
+    pub(crate) fn expand(
+        &mut self,
+        cells: &[u8; CELL_COUNT],
+        evaluation: &Evaluation,
+        candidates: Option<&[u8]>,
+    ) {
         self.finish_leaf(
-            Node::live(cells, evaluation),
+            Node::live(cells, evaluation, candidates),
             Estimate::from_evaluation(evaluation),
         );
     }
@@ -264,7 +338,11 @@ impl Tree {
     fn backup(&mut self, mut estimate: Estimate) {
         for &(node, selected) in self.trail.iter().rev() {
             estimate = estimate.for_parent();
-            let edge = &mut self.nodes[node].edges[selected];
+            let parent = &mut self.nodes[node];
+            if self.parameters.tracks_fpu() {
+                parent.child_outcome_sum += estimate.win - estimate.loss;
+            }
+            let edge = &mut parent.edges[selected];
             edge.record(estimate);
             if node == 0 {
                 let outcome = estimate.win - estimate.loss;
@@ -353,22 +431,55 @@ mod tests {
         let mut evaluation = [0.0; WIDTH];
         evaluation[..2].copy_from_slice(&[0.6, 0.4]);
         evaluation[CELL_COUNT + 2] = 1.0;
-        let mut node = Node::live(&cells, &evaluation);
+        let mut node = Node::live(&cells, &evaluation, None);
 
-        let first = node.choose_edge();
+        let first = node.choose_edge(SearchParameters::default(), false);
         assert_eq!(node.edges[first].action, 0);
         node.edges[first].record(Estimate {
             win: 0.4,
             loss: 0.6,
             ..Estimate::default()
         });
-        assert_eq!(node.choose_edge(), first);
+        assert_eq!(node.choose_edge(SearchParameters::default(), false), first);
         assert_eq!(node.edges.len(), 1);
     }
 
     #[test]
+    fn katagomo_fpu_explores_more_at_a_noisy_root() {
+        let mut cells = [1; CELL_COUNT];
+        cells[..2].fill(0);
+        let mut evaluation = [0.0; WIDTH];
+        evaluation[..2].copy_from_slice(&[0.6, 0.4]);
+        evaluation[CELL_COUNT] = 0.35;
+        let parameters = SearchParameters {
+            cpuct: 1.0,
+            cpuct_log: 0.45,
+            cpuct_visit_offset: 0.01,
+            fpu_reduction: 0.2,
+            root_fpu_reduction: 0.0,
+            ..SearchParameters::default()
+        };
+        for (root, expected_action) in [(true, 1), (false, 0)] {
+            let mut node = Node::live(&cells, &evaluation, None);
+            let first = node.choose_edge(parameters, root);
+            let estimate = Estimate::from_evaluation(&evaluation);
+            node.edges[first].record(estimate);
+            node.child_outcome_sum = estimate.win - estimate.loss;
+            let next = node.choose_edge(parameters, root);
+            assert_eq!(node.edges[next].action, expected_action);
+        }
+    }
+
+    #[test]
     fn confidence_changes_play_weights_without_changing_visits() {
-        let mut tree = Tree::new(0, &[], &[0; CELL_COUNT], &[0.0; WIDTH]);
+        let mut tree = Tree::new(
+            0,
+            &[],
+            &[0; CELL_COUNT],
+            &[0.0; WIDTH],
+            None,
+            SearchParameters::default(),
+        );
         for (index, count, win) in [(0, 40, true), (1, 200, false)] {
             tree.nodes[0].edges.push(Edge::new(index, 0.5));
             tree.trail = vec![(0, index as usize)];

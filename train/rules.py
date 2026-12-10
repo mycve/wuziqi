@@ -13,7 +13,7 @@ VALUE_WINDOW_COUNT = len(WINDOWS)
 EVALUATION_WIDTH = CELL_COUNT + 3
 WIN, DRAW, LOSS = range(3)
 OUTCOMES = ("live", "black", "white", "draw")
-ABI_VERSION = 10
+ABI_VERSION = 12
 NO_LOSS_PROVEN, FORCED_LOSS, PROOF_EXHAUSTED = range(3)
 POLICY_WEIGHTS = (1 << 16) + ((SIZE + 1) // 2) ** 2
 POLICY_EMBEDDING = 8
@@ -97,6 +97,17 @@ class VisitRow(c.Structure):
 PlayWeightRow = c.c_double * CELL_COUNT
 
 
+class SearchParameters(c.Structure):
+    _fields_ = [
+        ("cpuct", c.c_double),
+        ("cpuct_log", c.c_double),
+        ("cpuct_base", c.c_double),
+        ("cpuct_visit_offset", c.c_double),
+        ("fpu_reduction", c.c_double),
+        ("root_fpu_reduction", c.c_double),
+    ]
+
+
 class Rules:
     """Own a batch of Rust boards and its reusable C buffers on one thread."""
 
@@ -118,7 +129,9 @@ class Rules:
             c.c_void_p, c.POINTER(RulePath), c.POINTER(RulePosition), c.c_uint32,
         )
         lib.wuziqi_rules_batch.restype = c.c_bool
-        lib.wuziqi_search_start.argtypes = (c.c_void_p, c.POINTER(RulePath), c.c_void_p, c.c_uint32)
+        lib.wuziqi_search_start.argtypes = (
+            c.c_void_p, c.POINTER(RulePath), c.c_void_p, c.c_uint32, c.POINTER(SearchParameters),
+        )
         lib.wuziqi_search_start.restype = c.c_bool
         if root_tactics := getattr(lib, "wuziqi_search_root_tactics", None):
             root_tactics.argtypes = (c.c_void_p, c.POINTER(c.c_uint8), c.c_uint32)
@@ -276,12 +289,15 @@ class Rules:
                 raise ValueError(f"Rust rules rejected the move sequence: {moves}")
         return self._read_positions(len(requests))
 
-    def search_start(self, requests: list[tuple[int, list[int]]], evaluations: torch.Tensor) -> None:
+    def search_start(
+        self, requests: list[tuple[int, list[int]]], evaluations: torch.Tensor,
+        parameters: SearchParameters | None = None,
+    ) -> None:
         handle = self._open_handle()
         count = len(requests)
         self._write_paths(requests)
         address = self._evaluation_address(evaluations, count)
-        if not self._lib.wuziqi_search_start(handle, self._requests, address, count):
+        if not self._lib.wuziqi_search_start(handle, self._requests, address, count, parameters):
             raise RuntimeError("Rust PUCT rejected the search roots")
 
     def search_root_tactics(self, roots: int) -> list[int | None]:

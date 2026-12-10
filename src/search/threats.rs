@@ -215,6 +215,26 @@ impl ThreatTable {
         self.fours[player as usize].bits
     }
 
+    /// Search immediate wins or moves that can avoid a certified loss.
+    /// Leave all legal moves available in a forced loss.
+    pub fn tactical_candidates(&self, player: Player) -> Option<impl Iterator<Item = Square>> {
+        let wins = self.wins(player);
+        if wins != U256::ZERO {
+            return Some(squares(wins));
+        }
+        let opponent = player.opponent();
+        let their_wins = self.wins(opponent);
+        match their_wins.count_ones() {
+            0 => self
+                .fork_defenses(opponent)
+                .map(|blocks| blocks | self.fours(player))
+                .filter(|&candidates| candidates != U256::ZERO)
+                .map(squares),
+            1 => Some(squares(their_wins)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn feature_bits(&self, player: Player) -> [U256; THREAT_KINDS] {
         let opponent = player.opponent();
         [
@@ -248,6 +268,30 @@ impl ThreatTable {
             }
         }
         wins
+    }
+
+    /// Squares that prevent every opposing move from creating two winning points.
+    /// The caller handles immediate wins and its own counter-fours separately.
+    pub(super) fn fork_defenses(&self, attacker: Player) -> Option<U256> {
+        let mut defenses = self.empty;
+        let mut has_fork = false;
+        let fours = &self.fours[attacker as usize];
+        for gain in squares(fours.bits) {
+            if fours.counts[index(gain)] < 2 {
+                continue;
+            }
+            let wins = self.wins_created_by(gain, attacker);
+            let endpoints = wins.count_ones();
+            if endpoints < 2 {
+                continue;
+            }
+            has_fork = true;
+            defenses &= gain.bit() | if endpoints == 2 { wins } else { U256::ZERO };
+            if defenses == U256::ZERO {
+                break;
+            }
+        }
+        has_fork.then_some(defenses)
     }
 
     pub(super) fn priorities(&self) -> Priorities {
@@ -406,6 +450,24 @@ mod tests {
             assert_eq!(predicted, table.wins(player));
             table.change(candidate, player, false);
         }
+    }
+
+    #[test]
+    fn fork_defenses_match_rechecking_every_legal_block() {
+        let mut board = Board::default();
+        board.play_path(&[83, 0, 84, 12, 85]).unwrap();
+        let mut table = ThreatTable::new(&board);
+        let expected = Square::new(6, 4).unwrap().bit() | Square::new(6, 8).unwrap().bit();
+        assert_eq!(table.fork_defenses(Player::Black), Some(expected));
+        for block in board.legal_moves() {
+            table.change(block, Player::White, true);
+            assert_eq!(
+                expected & block.bit() != U256::ZERO,
+                table.fork_defenses(Player::Black).is_none()
+            );
+            table.change(block, Player::White, false);
+        }
+        assert_eq!(table.fork_defenses(Player::Black), Some(expected));
     }
 
     fn check_against_full_scan(board: &Board, table: &ThreatTable) {
