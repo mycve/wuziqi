@@ -160,8 +160,8 @@ class RunConfig:
             raise ValueError("point_value must be a boolean")
         if config.point_value and (config.regional_value or config.value_threats or config.center_value):
             raise ValueError("point_value cannot be combined with other Value architectures")
-        if config.policy not in ("cnn", "cnn32", "cnn_root128", "sparse", "sparse_vector"):
-            raise ValueError('policy must be "cnn", "cnn32", "cnn_root128", "sparse", or "sparse_vector"')
+        if config.policy not in ("cnn", "cnn32", "cnn_root128", "cnn_d4_root128", "sparse", "sparse_vector"):
+            raise ValueError("unknown policy architecture")
         if config.training_device not in ("cpu", "cuda"):
             raise ValueError('training_device must be "cpu" or "cuda"')
         if config.cuda_memory_limit_mb is not None and (

@@ -1,9 +1,8 @@
-output = "target/alphazero-root128-leaf32"
+output = "target/alphazero-d4-scratch"
 resume = true
 async_selfplay = true
-policy = "cnn_root128"
-init_checkpoint = "models/selfplay-root128-leaf32.pt"
-center_value = true
+policy = "cnn_d4_root128"
+d4_value = true
 training_device = "cuda"
 opening_fraction = 0.0
 seed = 42

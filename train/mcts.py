@@ -68,15 +68,17 @@ class SearchRoot:
 
 def sample_guarded(
     rules: Rules, root: SearchRoot, move: int, visits: tuple[int, ...],
-) -> int:
+) -> tuple[int, tuple[int, ...]]:
     alternatives = [cell for cell, count in enumerate(visits) if count and cell != move]
     if not alternatives:
-        return move
+        return move, visits
     candidates = [move, *sorted(alternatives, key=lambda cell: -visits[cell])]
     proofs = rules.sampling_proofs(root.moves, candidates, nodes=255)
     if proofs[0] == FORCED_LOSS and NO_LOSS_PROVEN in proofs:
-        return candidates[proofs.index(NO_LOSS_PROVEN)]
-    return move
+        rejected = {cell for cell, proof in zip(candidates, proofs, strict=True) if proof == FORCED_LOSS}
+        corrected = tuple(0 if cell in rejected else count for cell, count in enumerate(visits))
+        return candidates[proofs.index(NO_LOSS_PROVEN)], corrected
+    return move, visits
 
 
 class Mcts:
@@ -187,6 +189,6 @@ class Mcts:
                 target[forced] = 1
                 counts = tuple(target)
             elif explore.vcf_sampling_guard:
-                move = sample_guarded(self.rules, game, move, counts)
+                move, counts = sample_guarded(self.rules, game, move, counts)
             decisions.append((move, counts))
         return decisions

@@ -14,10 +14,10 @@ from .policy import PolicyNetwork, SplitPolicyNetwork, policy_from_weights, poli
 from .replay import Replay, Sample
 from .rules import (
     CELL_COUNT, EVALUATION_WIDTH, FORCED_LOSS, NO_LOSS_PROVEN, POLICY_WEIGHTS,
-    PROOF_EXHAUSTED, SIZE, VECTOR_POLICY_WEIGHTS, WIN, Position, Rules, rules_library,
+    PROOF_EXHAUSTED, SIZE, SYMMETRIES, VECTOR_POLICY_WEIGHTS, WIN, Position, Rules, rules_library,
 )
 from .run_config import ArenaConfig, EarlyStopConfig, Exploration, RunConfig
-from .selfplay import SYMMETRIES, TrainingPlateau, select_openings, train_batch
+from .selfplay import TrainingPlateau, select_openings, train_batch
 from .selfplay_games import Game, collect_games
 from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .sparse_policy import SparsePolicyNetwork, logits_for
@@ -216,11 +216,12 @@ class RulesTests(unittest.TestCase):
             root = SearchRoot(0, position, Random(42), moves)
             visits = tuple(20 if i == 5 else 236 if i == 4 else 0 for i in range(CELL_COUNT))
             state = root.rng.getstate()
-            self.assertEqual(sample_guarded(rules, root, 5, visits), 4)
+            self.assertEqual(sample_guarded(rules, root, 5, visits),
+                             (4, tuple(236 if i == 4 else 0 for i in range(CELL_COUNT))))
             self.assertEqual(root.rng.getstate(), state)
             timeout = Mock(spec=Rules)
             timeout.sampling_proofs.return_value = bytes((FORCED_LOSS, PROOF_EXHAUSTED))
-            self.assertEqual(sample_guarded(timeout, root, 5, visits), 5)
+            self.assertEqual(sample_guarded(timeout, root, 5, visits), (5, visits))
 
     def test_sparse_training_refreshes_native_priors_on_reusing_a_board(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
@@ -328,7 +329,6 @@ class RulesTests(unittest.TestCase):
             self.assertEqual((winning_move, opening_move), (4, CELL_COUNT - 1))
             self.assertEqual((first[4], second[-1], sum(first), sum(second)), (3, 3, 3, 3))
 
-
 class SupervisionTests(unittest.TestCase):
     def test_value_clip_preserves_inference_and_passes_saturated_gradients(self) -> None:
         values = torch.tensor([-2.0, 0.0, 0.5, 1.0, 3.0], requires_grad=True)
@@ -368,6 +368,20 @@ class SupervisionTests(unittest.TestCase):
                 optimized = restored.cpu_inference()(planes)
                 self.assertEqual(original.shape, (16, CELL_COUNT))
                 torch.testing.assert_close(optimized, original, rtol=0, atol=3e-6)
+
+    @torch.inference_mode()
+    def test_d4_root_and_leaf_policy_transform_logits_with_the_board(self) -> None:
+        torch.manual_seed(31)
+        policy = policy_from_weights(SplitPolicyNetwork(d4=True).state_dict()).eval()
+        planes = torch.rand(3, 2, CELL_COUNT).round()
+        for network in (policy.leaf, policy.root):
+            fast = network.cpu_inference()
+            reference = network(planes)
+            torch.testing.assert_close(fast(planes), reference, rtol=0, atol=3e-6)
+            for symmetry in SYMMETRIES:
+                expected = reference[:, symmetry]
+                torch.testing.assert_close(network(planes[:, :, symmetry]), expected, rtol=0, atol=3e-6)
+                torch.testing.assert_close(fast(planes[:, :, symmetry]), expected, rtol=0, atol=3e-6)
 
     @torch.inference_mode()
     def test_policy_can_distinguish_a_five_completed_by_the_candidate(self) -> None:
@@ -430,20 +444,6 @@ class SupervisionTests(unittest.TestCase):
         self.assertAlmostEqual(b[:CELL_COUNT].sum().item(), 1, delta=1e-6)
         self.assertEqual(b.numel(), CELL_COUNT + 3)
         self.assertAlmostEqual(b[CELL_COUNT:].sum().item(), 1, delta=1e-6)
-
-    def test_symmetry_keeps_stones_and_visit_counts_aligned(self) -> None:
-        stones = (1,) + (0,) * (CELL_COUNT - 2) + (2,)
-        visits = (0, 5) + (0,) * (CELL_COUNT - 2)
-        original = Sample(stones, 1, visits, WIN)
-        self.assertEqual(len(set(SYMMETRIES)), 8)
-        for mapping in SYMMETRIES:
-            self.assertEqual(set(mapping), set(range(CELL_COUNT)))
-            augmented = original.transformed(mapping)
-            self.assertEqual(augmented.stones[mapping.index(0)], 1)
-            self.assertEqual(augmented.stones[mapping.index(CELL_COUNT - 1)], 2)
-            self.assertEqual(augmented.visits[mapping.index(1)], 5)
-            self.assertEqual(augmented.wdl, WIN)
-
 
 class LoopTests(unittest.TestCase):
     def test_training_loss_plateau_uses_a_full_window_and_tracks_improvements(self) -> None:

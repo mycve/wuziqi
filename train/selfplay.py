@@ -19,7 +19,7 @@ from torch.nn import functional as F
 from .mcts import Mcts
 from .policy import ConvolutionPolicy, PolicyNetwork, SplitPolicyNetwork, policy_planes
 from .replay import Replay, Sample, read_samples
-from .rules import CELL_COUNT, SIZE, SYMMETRIES, Rules
+from .rules import CELL_COUNT, SIZE, Rules
 from .run_config import EarlyStopConfig, RunConfig
 from .selfplay_games import (
     Game, collect_games, collect_parallel_games, configure_worker, summarize_games, write_games,
@@ -297,8 +297,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         value = ValueNetwork()
     if config.policy == "cnn32":
         policy = PolicyNetwork(channels=32)
-    elif config.policy == "cnn_root128":
-        policy = SplitPolicyNetwork()
+    elif config.policy in ("cnn_root128", "cnn_d4_root128"):
+        policy = SplitPolicyNetwork(d4=config.policy == "cnn_d4_root128")
     elif config.policy != "cnn":
         policy = SparsePolicyNetwork(vector=config.policy == "sparse_vector")
     if not completed and config.init_checkpoint is not None:
@@ -510,10 +510,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             for _ in range(steps):
                 if deadline is not None and perf_counter() >= deadline - 1:
                     break
-                batch = [
-                    replay.sample(rng).transformed(rng.choice(SYMMETRIES))
-                    for _ in range(config.batch_size)
-                ]
+                batch = [replay.sample(rng) for _ in range(config.batch_size)]
                 losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch, rules))
             if not losses:
                 break
@@ -545,6 +542,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 "selfplay_threads_per_worker": worker_threads,
                 "seed": config.seed,
                 "simulations_per_move": config.simulations,
+                "search_budget": "fixed",
                 "dirichlet_fraction": config.exploration.dirichlet_fraction,
                 "exploration": "katagomo",
                 "temperature": config.exploration.temperature,

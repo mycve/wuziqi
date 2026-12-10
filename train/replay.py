@@ -15,14 +15,6 @@ class Sample:
     visits: tuple[int, ...]
     wdl: int
 
-    def transformed(self, indices: tuple[int, ...]) -> "Sample":
-        return Sample(
-            tuple(self.stones[index] for index in indices),
-            self.to_move,
-            tuple(self.visits[index] for index in indices),
-            self.wdl,
-        )
-
 
 _RECORD = Struct(f"<{CELL_COUNT}sBB{CELL_COUNT}H")
 
