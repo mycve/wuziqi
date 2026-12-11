@@ -392,9 +392,17 @@ analysisMode.addEventListener("click", () => {
     stopAnalysis();
     analysis = false;
     analysisPaused = false;
+    // 电脑待走时，若分析流已给出结论，直接落这手经长期预算验证的棋，
+    // 不再用每手限时的短预算重新搜索一遍。
+    const engineTurn = game.status === "live" && game.turn !== human;
+    const verified = engineTurn ? analysisReply : null;
     analysisReply = null;
     render();
-    if (game.status === "live" && game.turn !== human) void play({ moves: game.moves, human });
+    if (engineTurn) {
+      void play(verified
+        ? { moves: [...game.moves, verified.cell], human }
+        : { moves: game.moves, human });
+    }
   } else if (request) {
     void play({ moves: request.moves, human: request.human, analysis: true });
   } else {
