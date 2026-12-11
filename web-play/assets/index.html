@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="在浏览器里与 Rust 五子棋引擎对弈">
   <title>五子棋</title>
-  <link rel="stylesheet" href="/style.css?v=6">
-  <script src="/game.js?v=6" defer></script>
+  <link rel="stylesheet" href="/style.css?v=7">
+  <script src="/game.js?v=7" defer></script>
 </head>
 <body>
   <main class="page">
@@ -86,16 +86,16 @@
             <dl class="search-data">
               <div><dt>搜索着法</dt><dd id="reply-cell">—</dd></div>
               <div><dt>深度</dt><dd id="reply-depth">—</dd></div>
-              <div><dt>节点</dt><dd id="reply-nodes">—</dd></div>
+              <div class="search-detail"><dt>节点</dt><dd id="reply-nodes">—</dd></div>
+              <div class="search-detail"><dt title="搜索黑方得分率">搜索得分</dt><dd id="reply-score">—</dd></div>
+              <div class="search-detail"><dt title="每秒搜索节点数">NPS</dt><dd id="reply-nps">—</dd></div>
+              <div class="search-detail"><dt>搜索线程</dt><dd id="reply-threads">—</dd></div>
+              <div class="search-detail"><dt>实际用时</dt><dd id="reply-time">—</dd></div>
+              <div class="search-detail" id="reply-budget-row"><dt>用时预算</dt><dd id="reply-budget">—</dd></div>
               <div class="search-detail search-mate">
                 <dt title="M8 表示从搜索局面起双方合计再走 8 手">杀棋</dt>
                 <dd id="reply-mate" aria-live="polite">—</dd>
               </div>
-              <div class="search-detail"><dt>实际用时</dt><dd id="reply-time">—</dd></div>
-              <div class="search-detail" id="reply-budget-row"><dt>用时预算</dt><dd id="reply-budget">—</dd></div>
-              <div class="search-detail"><dt title="每秒搜索节点数">NPS</dt><dd id="reply-nps">—</dd></div>
-              <div class="search-detail"><dt>搜索线程</dt><dd id="reply-threads">—</dd></div>
-              <div class="search-detail"><dt title="搜索黑方得分率">搜索得分</dt><dd id="reply-score">—</dd></div>
             </dl>
           </section>
           <section class="score-panel" aria-labelledby="score-title">
