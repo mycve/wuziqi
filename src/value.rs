@@ -8,6 +8,7 @@ use crate::search::threats::{REGION_MASKS, THREAT_KINDS, THREAT_REGIONS, ThreatT
 #[cfg(target_arch = "x86_64")]
 mod avx;
 mod point;
+mod pt;
 
 const WINDOW_SIZE: usize = 6;
 // Each diagonal direction has SIZE² interior starts and 2*SIZE-1 boundary
@@ -242,6 +243,9 @@ impl ValueModel {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.starts_with(b"PK\x03\x04") {
+            return pt::load(bytes);
+        }
         let header_size = 4 + 4 * FORMAT.len();
         if bytes.len() < header_size {
             return Err(io::Error::new(

@@ -156,7 +156,7 @@ def main() -> None:
             raise ValueError("restart the Web engine to expose its turn time limit")
         model = settings.get("model_label")
         if not model:
-            raise ValueError("launch the Web engine with --value <value.bin>")
+            raise ValueError("launch the Web engine with --value <value.pt|value.bin>")
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
