@@ -30,8 +30,7 @@ from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .sparse_policy import SparsePolicyNetwork
 from .value import (
     CenteredValueNetwork, D4ValueNetwork, MotifValueNetwork, PointValueNetwork, RegionalValueNetwork,
-    ThreatValueNetwork, ValueNetwork,
-    export_value, load_value,
+    ThreatValueNetwork, ValueNetwork, load_value,
 )
 
 PolicyModel = ConvolutionPolicy | SparsePolicyNetwork
@@ -215,7 +214,6 @@ def save_round(
             {"policy": policy_optimizer.state_dict(), "value": value_optimizer.state_dict()},
             stage / "optimizers.pt",
         )
-        export_value(value, stage / "value.bin")
         if budget is not None:
             started, deadline = budget
             metrics["budget_elapsed_seconds"] = perf_counter() - started

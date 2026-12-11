@@ -1,15 +1,30 @@
 import ctypes as c
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import torch
 
+from .policy import PolicyNetwork
 from .rules import CELL_COUNT, RulePath, rules_library
-from .value import MotifValueNetwork
+from .selfplay import save_round
+from .value import MotifValueNetwork, ValueNetwork, load_value
 
 
 class ValueCheckpointTests(unittest.TestCase):
+    def test_training_round_saves_value_pt_without_binary_export(self) -> None:
+        policy, value = PolicyNetwork(), ValueNetwork()
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "round-001"
+            self.assertTrue(save_round(
+                output, [], {}, policy, value,
+                torch.optim.AdamW(policy.parameters()), torch.optim.AdamW(value.parameters()),
+            ))
+            restored = load_value(output / "value.pt")
+            torch.testing.assert_close(restored.output.weight, value.output.weight)
+            self.assertFalse((output / "value.bin").exists())
+
     def test_rust_search_accepts_unexported_motif_checkpoint(self) -> None:
         library = rules_library(Path(__file__).resolve().parents[1] / "target" / "release")
         if not library.is_file():
