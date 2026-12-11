@@ -1,6 +1,5 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from io import BytesIO
 from math import exp, isfinite, log
 from random import Random
 from time import perf_counter
@@ -67,17 +66,6 @@ class SearchRoot:
     moves: list[int] = field(default_factory=list)
 
 
-def review_candidates(greedy: int, visits: Sequence[int], priors: Sequence[float]) -> tuple[int, ...]:
-    ranked = sorted(
-        (move for move, count in enumerate(visits) if count > 0 and move != greedy),
-        key=lambda move: (-visits[move], move),
-    )
-    if len(ranked) > 2:
-        best_prior = max(ranked[2:], key=lambda move: (priors[move], -move))
-        return greedy, *ranked[:2], best_prior
-    return greedy, *ranked
-
-
 class Mcts:
     def __init__(
         self, rules: Rules, policy: PolicyNetwork, value: ValueNetwork,
@@ -95,15 +83,7 @@ class Mcts:
         )
         self.deterministic = deterministic
 
-    @property
-    def alpha_beta_review(self) -> bool:
-        return self.exploration is not None and not self.deterministic
-
     def prepare_inference(self) -> None:
-        if self.alpha_beta_review:
-            snapshot = BytesIO()
-            torch.save(self.value.state_dict(), snapshot)
-            self.rules.set_alpha_beta_value(snapshot.getvalue())
         self.value_forward = self.value.inference()
         self.policy_forward = self.policy.cpu_inference()
 
@@ -139,7 +119,6 @@ class Mcts:
             return []
         roots = self._evaluate_live([game.position for game in games])
         explore = self.exploration
-        review_priors = roots[:, :CELL_COUNT].tolist() if self.alpha_beta_review else None
         if explore is not None:
             for game, evaluation in zip(games, roots, strict=True):
                 priors = evaluation[:CELL_COUNT].tolist()
@@ -173,18 +152,8 @@ class Mcts:
         decisions = []
         selection = self.rules.search_play_weights(len(games))
         proofs = [row[2] for row in self.rules.search_vct_stats(len(games))] if verified_vct else [0] * len(games)
-        replacements = [greedy for greedy, _ in visits]
-        if review_priors is not None:
-            candidates = [
-                (greedy,) if forced is not None or proof else review_candidates(greedy, counts, priors)
-                for (greedy, counts), priors, forced, proof in zip(
-                    visits, review_priors, tactics, proofs, strict=True,
-                )
-            ]
-            if any(len(row) > 1 for row in candidates):
-                replacements = self.rules.search_rerank(candidates)
-        for game, (greedy, counts), weights, forced, proof, replacement in zip(
-            games, visits, selection, tactics, proofs, replacements, strict=True,
+        for game, (greedy, counts), weights, forced, proof in zip(
+            games, visits, selection, tactics, proofs, strict=True,
         ):
             if proof == 1:
                 decisions.append((greedy, counts))
@@ -192,12 +161,6 @@ class Mcts:
             temperature = katagomo_temperature(
                 len(game.moves), explore.temperature, explore.temperature_final, explore.temperature_halflife_19x19,
             )
-            if replacement != greedy:
-                counts, weights = list(counts), list(weights)
-                counts[greedy], counts[replacement] = counts[replacement], counts[greedy]
-                weights[greedy], weights[replacement] = weights[replacement], weights[greedy]
-                counts = tuple(counts)
-                greedy = replacement
             move = choose_move(greedy, weights, game.rng, temperature)
             if forced is not None:
                 move = forced

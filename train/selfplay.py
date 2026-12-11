@@ -443,7 +443,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 "simulations_per_move": config.simulations,
                 "search_budget": "fixed",
                 "exploration_parameters": asdict(config.exploration),
-                "policy_target_search": "mcts_with_alpha_beta_root_review",
+                "policy_target_search": "mcts_visits",
                 "dirichlet_fraction": config.exploration.dirichlet_fraction,
                 "exploration": "katagomo",
                 "temperature": config.exploration.temperature,

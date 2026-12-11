@@ -8,11 +8,11 @@ use std::slice;
 use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE};
 use wuziqi::search::threats::ThreatTable;
 use wuziqi::search::{review_vct, root_tactical_move};
-use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes, ValueModel};
+use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes};
 
 use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 17;
+const ABI_VERSION: u32 = 18;
 const INVALID_PATH: u8 = 255;
 
 #[repr(C)]
@@ -155,7 +155,6 @@ pub struct Rules {
     boards: Vec<Slot>,
     trees: Vec<Tree>,
     pending: Vec<Pending>,
-    alpha_beta_value: Option<ValueModel>,
 }
 
 #[unsafe(no_mangle)]
@@ -174,7 +173,6 @@ pub extern "C" fn wuziqi_rules_create(slots: u32) -> *mut Rules {
         boards,
         trees: Vec::new(),
         pending: Vec::new(),
-        alpha_beta_value: None,
     }))
 }
 
