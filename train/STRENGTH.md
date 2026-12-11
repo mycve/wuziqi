@@ -9,6 +9,8 @@ python -m train.strength --config selfplay.server.toml --old <基准轮次目录
 
 同一份配置、两份固定权重、同一批开局，各下黑白两局。开局由配置的种子确定，剔除对称重复，默认 64 对。模拟次数和 VCT 开关取自配置，两方共用，根噪声和随机落子均关闭。报告保存每局棋谱和权重哈希。
 
+评估 Web 使用的 Value 时，在命令后加 `--alpha-beta-ms 1000 --alpha-beta-workers 8`。同一批开局再跑一组 Alpha–Beta 换色对局，双方各直接加载 `value.pt`。每步单线程独立搜索，`--alpha-beta-workers` 控制并行开局对数。报告的 `alpha_beta` 保存每对开局结果和得分区间。启用后，MCTS 与 Alpha–Beta 的得分区间下界都须超过晋级门槛。
+
 ## 报告怎么读
 
 - `arena` 给出换色得分和按开局成对计算的 95% 后验区间。

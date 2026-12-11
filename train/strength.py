@@ -1,6 +1,7 @@
-"""Evaluate a candidate with paired MCTS games and independently proved regret."""
+"""Evaluate a candidate with paired games and independently proved regret."""
 
 import argparse
+import ctypes as c
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -208,13 +209,19 @@ def tactical_report(
     }
 
 
-def promotion(lower: float, upper: float, target: float, tactics: dict) -> dict:
+def promotion(
+    lower: float, upper: float, target: float, tactics: dict, *,
+    alpha_beta_interval: tuple[float, float] | None = None,
+) -> dict:
     fixtures = tactics["fixtures"]
     regressions = [row["id"] for row in fixtures if row["comparison"] == "regression"]
     unresolved = [
         row["id"] for row in fixtures
         if row["root_proof"]["outcome"] is not None and row["comparison"] == "unresolved"
     ]
+    if alpha_beta_interval is not None:
+        lower = min(lower, alpha_beta_interval[0])
+        upper = min(upper, alpha_beta_interval[1])
     if regressions or upper < target:
         decision = "reject"
     elif lower > target and tactics["certified_optima"] and not unresolved:
@@ -231,6 +238,39 @@ def checkpoint_info(path: Path) -> dict:
     }}
 
 
+class AlphaBetaPair(c.Structure):
+    _fields_ = [("black", c.c_int8), ("white", c.c_int8)]
+
+
+def alpha_beta_arena(
+    library: Path, old: Path, new: Path, openings: list[tuple[int, int]],
+    time_ms: int, workers: int, seed: int,
+) -> dict:
+    play = c.CDLL(str(library.resolve())).wuziqi_arena
+    opening_type = c.c_uint8 * 2
+    play.argtypes = (
+        c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.POINTER(opening_type),
+        c.POINTER(AlphaBetaPair), c.c_uint32, c.c_uint32, c.c_uint32,
+    )
+    play.restype = c.c_bool
+    reference = (old / "value.pt").read_bytes()
+    candidate = (new / "value.pt").read_bytes()
+    starts = (opening_type * len(openings))(*(opening_type(*opening) for opening in openings))
+    results = (AlphaBetaPair * len(openings))()
+    if not play(candidate, len(candidate), reference, len(reference), starts, results,
+                len(openings), time_ms, workers):
+        raise ValueError("Alpha-Beta arena could not use the supplied Value checkpoints or openings")
+    paired = [(result.black, result.white) for result in results]
+    scores = [score for pair in paired for score in pair]
+    return {
+        "time_ms_per_move": time_ms, "workers": min(workers, len(openings)), "games": len(scores),
+        "wins": scores.count(1), "draws": scores.count(0), "losses": scores.count(-1),
+        "score_rate": (1 + mean(scores)) / 2,
+        "paired_credible_interval_95": paired_score_interval(paired, 0.975, seed),
+        "openings": openings, "paired_results": paired,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="固定开局换色对弈，检查已证后悔值与 Value")
     parser.add_argument("--config", type=Path, required=True)
@@ -240,6 +280,8 @@ def main() -> int:
     parser.add_argument("--positions", type=Path, default=DEFAULT_POSITIONS)
     parser.add_argument("--pairs", type=int, default=64)
     parser.add_argument("--parallel-games", type=int, default=16)
+    parser.add_argument("--alpha-beta-ms", type=int, help="同时用 Alpha–Beta 评测 Value 的单步毫秒预算")
+    parser.add_argument("--alpha-beta-workers", type=int, default=1)
     parser.add_argument("--proof-nodes", type=int, default=20_000)
     parser.add_argument("--proof-micros", type=int, default=30_000)
     parser.add_argument("--target-score", type=float, default=0.5)
@@ -251,11 +293,16 @@ def main() -> int:
         parser.error("target score must be in [0.5, 1)")
     if not all(0 < v <= 2**32 - 1 for v in (args.proof_nodes, args.proof_micros)):
         parser.error("proof budgets must be positive 32-bit integers")
+    if args.alpha_beta_ms is not None and not all(
+        0 < v <= 2**32 - 1 for v in (args.alpha_beta_ms, args.alpha_beta_workers)
+    ):
+        parser.error("Alpha-Beta budget and workers must be positive 32-bit integers")
     if args.output.exists():
         parser.error(f"report already exists: {args.output}")
     try:
         config = RunConfig.load(args.config)
-        fixtures = paired_openings(opening_pairs(args.pairs, config.seed))
+        openings = opening_pairs(args.pairs, config.seed)
+        fixtures = paired_openings(openings)
         cases = load_positions(args.positions)
         old_info, new_info = checkpoint_info(args.old), checkpoint_info(args.new)
         if not config.rules_lib.is_file():
@@ -282,16 +329,29 @@ def main() -> int:
         "simulations_per_move": config.simulations,
         "exploration": asdict(new.exploration), "positions_file": str(args.positions.resolve()),
         "proof_budget": {"nodes_per_phase": args.proof_nodes, "micros_per_phase": args.proof_micros},
-        "arena": arena, "tactics": tactics, "promotion": promotion(*interval, args.target_score, tactics),
+        "arena": arena, "tactics": tactics,
         "matches": [{**asdict(match), "new_result": match.result()} for match in matches],
     }
+    alpha_beta_interval = None
+    if args.alpha_beta_ms is not None:
+        try:
+            native = alpha_beta_arena(config.rules_lib, args.old, args.new, openings,
+                                      args.alpha_beta_ms, args.alpha_beta_workers, config.seed)
+        except (OSError, ValueError, AttributeError) as error:
+            parser.error(str(error))
+        report["alpha_beta"] = native
+        alpha_beta_interval = native["paired_credible_interval_95"]
+    report["promotion"] = promotion(*interval, args.target_score, tactics, alpha_beta_interval=alpha_beta_interval)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output.parent) as temporary:
         staged = Path(temporary) / "report.json"
         staged.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         link(staged, args.output)
-    print(json.dumps({"arena": arena, "promotion": report["promotion"], "report": str(args.output)},
-                     ensure_ascii=False, indent=2))
+    summary = {key: report[key] for key in ("arena", "alpha_beta", "promotion") if key in report}
+    if "alpha_beta" in summary:
+        summary["alpha_beta"] = {key: value for key, value in summary["alpha_beta"].items()
+                                 if key not in ("openings", "paired_results")}
+    print(json.dumps({**summary, "report": str(args.output)}, ensure_ascii=False, indent=2))
     return int(args.require_promotion and report["promotion"]["decision"] != "promote")
 
 
