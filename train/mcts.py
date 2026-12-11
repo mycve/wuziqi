@@ -8,7 +8,7 @@ from time import perf_counter
 import torch
 
 from .policy import PolicyNetwork, policy_planes
-from .rules import CELL_COUNT, FORCED_LOSS, NO_LOSS_PROVEN, SIZE, Position, Rules, SearchParameters
+from .rules import CELL_COUNT, SIZE, Position, Rules, SearchParameters
 from .run_config import Exploration
 from .value import ValueNetwork, batch_value_features
 
@@ -76,21 +76,6 @@ def review_candidates(greedy: int, visits: Sequence[int], priors: Sequence[float
         best_prior = max(ranked[2:], key=lambda move: (priors[move], -move))
         return greedy, *ranked[:2], best_prior
     return greedy, *ranked
-
-
-def sample_guarded(
-    rules: Rules, root: SearchRoot, move: int, visits: tuple[int, ...],
-) -> tuple[int, tuple[int, ...]]:
-    alternatives = [cell for cell, count in enumerate(visits) if count and cell != move]
-    if not alternatives:
-        return move, visits
-    candidates = [move, *sorted(alternatives, key=lambda cell: -visits[cell])]
-    proofs = rules.sampling_proofs(root.moves, candidates, nodes=255)
-    if proofs[0] == FORCED_LOSS and NO_LOSS_PROVEN in proofs:
-        rejected = {cell for cell, proof in zip(candidates, proofs, strict=True) if proof == FORCED_LOSS}
-        corrected = tuple(0 if cell in rejected else count for cell, count in enumerate(visits))
-        return candidates[proofs.index(NO_LOSS_PROVEN)], corrected
-    return move, visits
 
 
 class Mcts:
@@ -219,7 +204,5 @@ class Mcts:
                 target = [0] * CELL_COUNT
                 target[forced] = 1
                 counts = tuple(target)
-            elif explore.vcf_sampling_guard:
-                move, counts = sample_guarded(self.rules, game, move, counts)
             decisions.append((move, counts))
         return decisions

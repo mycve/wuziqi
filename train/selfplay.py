@@ -59,15 +59,6 @@ class TrainingPlateau:
         else:
             self.stale_rounds += 1
 
-    def summary(self) -> str:
-        if self.average is None:
-            return f"  训练 loss 滚动窗口 {len(self.losses)}/{self.config.window} 轮"
-        return (
-            f"  训练 loss 滚动均值 {self.average:.4f} | "
-            f"最佳 {self.best:.4f}（第 {self.best_round:03d} 轮）| "
-            f"早停计数 {self.stale_rounds}/{self.config.patience}"
-        )
-
 
 def batch_losses(
     policy: PolicyNetwork, value: ValueNetwork, batch: list[Sample],
@@ -229,16 +220,14 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         for folder in config.output.glob("round-*")
         if folder.is_dir() and folder.name[6:].isascii() and folder.name[6:].isdigit()
     )
-    has_pending = any((config.output / "pending").glob("round-*/games.jsonl"))
-    if (completed or has_pending) and not config.resume:
-        parser.error("output already has training data; set resume = true or use a fresh output directory")
-    if has_pending and not config.async_selfplay:
-        parser.error("set async_selfplay = true to consume the pending self-play batches")
+    timed = config.max_training_seconds is not None
+    continuous = not timed
+    if timed and any((config.output / "pending").glob("round-*/games.jsonl")):
+        parser.error("max_training_seconds cannot consume pending batches from continuous self-play")
     progress = TrainingPlateau(config.early_stop)
     for index, _, metrics in completed:
         if index >= config.early_stop_start_round and metrics.get("policy_kind", "cnn") == config.policy:
             progress.observe(index, metrics["policy_loss"] + metrics["value_loss"])
-    timed = config.max_training_seconds is not None
     opening_pool = []
     if config.opening_pool is not None:
         rows = json.loads(config.opening_pool.read_text(encoding="utf-8"))
@@ -254,13 +243,10 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         if config.max_rounds is not None and latest_round >= config.max_rounds:
             print_round_limit(latest_round)
             return
-        if progress.stopped and not (timed or config.async_selfplay):
-            print_stop(progress, latest_round)
-            return
 
     max_games = max(config.games, config.validation_games)
-    workers = config.selfplay_workers if config.async_selfplay else min(config.selfplay_workers, max_games)
-    use_pool = workers > 1 or config.async_selfplay
+    workers = config.selfplay_workers if continuous else min(config.selfplay_workers, max_games)
+    use_pool = workers > 1 or continuous
     coordinator_slots = workers if use_pool else max_games
 
     torch.set_num_threads(config.torch_threads)
@@ -318,12 +304,12 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         mcts = Mcts(rules, inference_policy, inference_value, config.exploration)
         worker_threads = config.selfplay_worker_threads if workers > 1 else config.torch_threads
         context = get_context("spawn")
-        stop = context.Event() if config.async_selfplay else None
-        inbox = context.Queue(maxsize=2 * workers) if config.async_selfplay else None
+        stop = context.Event() if continuous else None
+        inbox = context.Queue(maxsize=2 * workers) if continuous else None
         if inbox is not None:
             stack.callback(inbox.close)
         published = None
-        if config.async_selfplay:
+        if continuous:
             published = PublishedWeights(
                 context.Value("q", previous_round), inference_policy.state_dict(), inference_value.state_dict(),
             )
@@ -364,11 +350,11 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         budget_start = perf_counter()
         deadline = None if not timed else budget_start + config.max_training_seconds
         reserve = 5.0
-        active_workers = workers if config.async_selfplay else min(workers, config.games)
-        per_worker, extra = (STREAM_GAMES_PER_WORKER, 0) if config.async_selfplay else divmod(config.games, active_workers)
+        active_workers = workers if continuous else min(workers, config.games)
+        per_worker, extra = (STREAM_GAMES_PER_WORKER, 0) if continuous else divmod(config.games, active_workers)
         workload = f"{per_worker}–{per_worker + 1}" if extra else str(per_worker)
         pipeline = None
-        if config.async_selfplay:
+        if continuous:
             assert executor is not None and stop is not None and inbox is not None
             actors = []
             pipeline = stack.enter_context(SelfplayPipeline(
@@ -385,9 +371,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 f"每收到 {config.games:,} 局触发训练",
                 flush=True,
             )
-        while (timed or config.async_selfplay or not progress.stopped) and (
-            config.max_rounds is None or index < config.max_rounds
-        ):
+        while config.max_rounds is None or index < config.max_rounds:
             game_deadline = None if deadline is None else deadline - reserve
             if game_deadline is not None and perf_counter() >= game_deadline:
                 break
@@ -444,7 +428,6 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 **game_stats,
                 "policy_kind": config.policy,
                 "training_device": config.training_device,
-                "async_selfplay": config.async_selfplay,
                 "cuda_peak_reserved_mb": (
                     torch.cuda.max_memory_reserved() / 1024**2 if config.training_device == "cuda" else None
                 ),
@@ -507,22 +490,18 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 inference_value.load_state_dict(value.state_dict())
             reserve = max(3.0, (perf_counter() - updates_started) * 1.3)
             previous_round = index
-            print_round_summary(output, metrics, progress)
+            print_round_summary(output, metrics)
     if config.max_rounds is not None and previous_round == config.max_rounds:
         print_round_limit(previous_round)
     elif timed:
         print(f"已结束 {config.max_training_seconds} 秒训练预算 | 最新权重 第 {previous_round:03d} 轮", flush=True)
-    elif not config.async_selfplay:
-        print_stop(progress, previous_round)
 
 
 def print_round_limit(latest_round: int) -> None:
     print(f"已达到轮数上限 | 最新权重 第 {latest_round:03d} 轮", flush=True)
 
 
-def print_round_summary(
-    output: Path, metrics: RoundMetrics, progress: TrainingPlateau
-) -> None:
+def print_round_summary(output: Path, metrics: RoundMetrics) -> None:
     budget_elapsed = metrics.get("budget_elapsed_seconds")
     status = []
     if "validation_loss" in metrics:
@@ -534,8 +513,6 @@ def print_round_summary(
         )
     if budget_elapsed is not None:
         status.append(f"  训练计时 {budget_elapsed:.1f} 秒\n")
-    elif not metrics.get("async_selfplay"):
-        status.append(progress.summary() + "\n")
     print(
         f"{output.name} 完成 | {metrics['games']:,} 局 | "
         f"黑胜 {metrics['black_wins']:,} · 白胜 {metrics['white_wins']:,} · 和 {metrics['draws']:,}\n"
@@ -549,14 +526,6 @@ def print_round_summary(
         f" | {metrics['training_device']} 更新 {metrics['optimizer_seconds']:.1f} 秒\n"
         f"{''.join(status)}"
         f"  已保存 {output}",
-        flush=True,
-    )
-
-
-def print_stop(progress: TrainingPlateau, latest_round: int) -> None:
-    print(
-        f"已停止 | 训练 loss 滚动均值连续 {progress.stale_rounds} 轮未明显改善 | "
-        f"最新权重 第 {latest_round:03d} 轮",
         flush=True,
     )
 

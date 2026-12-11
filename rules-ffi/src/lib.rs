@@ -5,76 +5,15 @@ use std::mem::{MaybeUninit, size_of};
 use std::ptr;
 use std::slice;
 
-use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE, Square};
+use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE};
 use wuziqi::search::threats::ThreatTable;
-use wuziqi::search::{SamplingProof, SamplingTactics, review_vct, root_tactical_move};
+use wuziqi::search::{review_vct, root_tactical_move};
 use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes, ValueModel};
 
 use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 16;
+const ABI_VERSION: u32 = 17;
 const INVALID_PATH: u8 = 255;
-
-/// Try sampled moves in order, using a shared tactical budget. Input and output
-/// are disjoint buffers of `count` bytes; the path contains `len` readable bytes.
-///
-/// # Safety
-/// The three buffers must be valid for their declared lengths and not overlap.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wuziqi_sampling_proofs(
-    path: *const u8,
-    len: u32,
-    candidates: *const u8,
-    output: *mut u8,
-    count: u32,
-    nodes: u8,
-    micros: u32,
-    stop_at_escape: bool,
-) -> bool {
-    if path.is_null()
-        || candidates.is_null()
-        || output.is_null()
-        || len as usize > CELL_COUNT
-        || count == 0
-        || count as usize > CELL_COUNT
-    {
-        return false;
-    }
-    let mut board = Board::default();
-    if board
-        .play_path(unsafe { slice::from_raw_parts(path, len as usize) })
-        .is_none()
-        || board.outcome().is_some()
-    {
-        return false;
-    }
-    let mut tactics = SamplingTactics::new(
-        &board,
-        nodes,
-        std::time::Duration::from_micros(micros.into()),
-    );
-    let candidates = unsafe { slice::from_raw_parts(candidates, count as usize) };
-    let output = unsafe { slice::from_raw_parts_mut(output, count as usize) };
-    output.fill(2);
-    for (&cell, proof) in candidates.iter().zip(output) {
-        let cell = usize::from(cell);
-        let Some(square) = Square::new(cell / SIZE, cell % SIZE) else {
-            return false;
-        };
-        if board.stone_at(square).is_some() {
-            return false;
-        }
-        *proof = match tactics.check(square) {
-            SamplingProof::NoLossProven => 0,
-            SamplingProof::ForcedLoss => 1,
-            SamplingProof::BudgetExhausted => 2,
-        };
-        if *proof == 2 || (stop_at_escape && *proof == 0) {
-            break;
-        }
-    }
-    true
-}
 
 #[repr(C)]
 pub struct VctResult {

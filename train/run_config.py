@@ -15,7 +15,6 @@ class Exploration:
     root_temperature_final: float = 1.2
     dirichlet_fraction: float = 0.25
     dirichlet_total_concentration: float = 10.83
-    vcf_sampling_guard: bool = False
     mcts_verified_vct: bool = False
     nn_policy_temperature: float = 1.0
     cpuct: float = 1.5
@@ -26,9 +25,8 @@ class Exploration:
     root_fpu_reduction: float | None = None
 
     def __post_init__(self) -> None:
-        for key in ("vcf_sampling_guard", "mcts_verified_vct"):
-            if type(getattr(self, key)) is not bool:
-                raise ValueError(f"exploration.{key} must be a boolean")
+        if type(self.mcts_verified_vct) is not bool:
+            raise ValueError("exploration.mcts_verified_vct must be a boolean")
         if type(self.dirichlet_fraction) not in (int, float) or not 0 <= self.dirichlet_fraction <= 1:
             raise ValueError("exploration.dirichlet_fraction must be between 0 and 1")
         for key in ("temperature", "temperature_final", "temperature_halflife_19x19",
@@ -64,8 +62,6 @@ class EarlyStopConfig:
 class RunConfig:
     output: Path
     rules_lib: Path
-    resume: bool = True
-    motif_value: bool = True
     seed: int = 42
     games: int = 16
     torch_threads: int = 4
@@ -76,7 +72,6 @@ class RunConfig:
     steps: int = 24
     batch_size: int = 32
     training_sample_ratio: float | None = None
-    async_selfplay: bool = False
     validation_games: int = 8
     max_rounds: int | None = None
     early_stop_start_round: int = 1
@@ -123,14 +118,8 @@ class RunConfig:
             data["opening_pool"] = (path.resolve().parent / value).resolve()
 
         config = cls(**data)
-        if type(config.resume) is not bool:
-            raise ValueError("resume must be a boolean")
-        if type(config.async_selfplay) is not bool:
-            raise ValueError("async_selfplay must be a boolean")
-        if config.async_selfplay and config.max_training_seconds is not None:
-            raise ValueError("async_selfplay supports max_rounds instead of max_training_seconds")
-        if config.motif_value is not True or config.policy != "cnn32":
-            raise ValueError("training requires motif_value = true and policy = 'cnn32'")
+        if config.policy != "cnn32":
+            raise ValueError("training requires policy = 'cnn32'")
         if config.training_device not in ("cpu", "cuda"):
             raise ValueError('training_device must be "cpu" or "cuda"')
         if config.cuda_memory_limit_mb is not None and (

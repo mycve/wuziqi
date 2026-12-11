@@ -1,8 +1,5 @@
 output = "target/alphazero-motif-cnn32-local"
-resume = true
-async_selfplay = true
 policy = "cnn32"
-motif_value = true
 training_device = "cuda"
 opening_fraction = 0.0
 seed = 42
@@ -26,4 +23,3 @@ root_temperature = 1.8
 root_temperature_final = 1.2
 dirichlet_fraction = 0.25
 dirichlet_total_concentration = 10.83
-vcf_sampling_guard = true

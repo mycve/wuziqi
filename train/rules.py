@@ -13,8 +13,7 @@ VALUE_WINDOW_COUNT = len(WINDOWS)
 EVALUATION_WIDTH = CELL_COUNT + 3
 WIN, DRAW, LOSS = range(3)
 OUTCOMES = ("live", "black", "white", "draw")
-ABI_VERSION = 16
-NO_LOSS_PROVEN, FORCED_LOSS, PROOF_EXHAUSTED = range(3)
+ABI_VERSION = 17
 
 
 def _symmetries() -> list[tuple[int, ...]]:
@@ -146,11 +145,6 @@ class Rules:
             c.c_void_p, c.POINTER(RootReviewRow), c.POINTER(c.c_uint8), c.c_uint32,
         )
         lib.wuziqi_search_rerank.restype = c.c_bool
-        lib.wuziqi_sampling_proofs.argtypes = (
-            c.c_char_p, c.c_uint32, c.c_char_p, c.c_void_p, c.c_uint32,
-            c.c_uint8, c.c_uint32, c.c_bool,
-        )
-        lib.wuziqi_sampling_proofs.restype = c.c_bool
         lib.wuziqi_review_vct.argtypes = (
             c.c_char_p, c.c_uint32, c.c_uint32, c.c_uint32, c.POINTER(NativeVctResult),
         )
@@ -214,20 +208,6 @@ class Rules:
                      bytes(row.codes) if row.outcome == 0 else None)
             for row in self._result_rows[:count]
         ]
-
-    def sampling_proofs(
-        self, path: list[int], candidates: list[int], *, nodes: int = 24, micros: int = 1000,
-        stop_at_escape: bool = True,
-    ) -> bytes:
-        self._open_handle()
-        if not (0 <= nodes <= 255 and 0 <= micros <= 0xFFFF_FFFF):
-            raise ValueError("invalid sampling proof budget")
-        output = (c.c_uint8 * len(candidates))()
-        if not self._lib.wuziqi_sampling_proofs(
-            bytes(path), len(path), bytes(candidates), output, len(candidates), nodes, micros, stop_at_escape,
-        ):
-            raise ValueError("Rust rejected the sampling proof position or candidates")
-        return bytes(output)
 
     def review_vct(self, path: list[int], *, nodes: int = 100_000, micros: int = 200_000) -> VctReview:
         self._open_handle()

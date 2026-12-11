@@ -278,51 +278,6 @@ struct Search<'a> {
 
 struct TimedOut;
 
-pub enum SamplingProof {
-    NoLossProven,
-    ForcedLoss,
-    BudgetExhausted,
-}
-
-pub struct SamplingTactics {
-    search: Search<'static>,
-    player: Player,
-    remaining: u8,
-}
-
-impl SamplingTactics {
-    pub fn new(board: &Board, nodes: u8, time_limit: Duration) -> Self {
-        Self {
-            search: Search::new(board, time_limit, false),
-            player: board.to_move(),
-            remaining: nodes,
-        }
-    }
-
-    /// Test a legal candidate for an opponent win in at most two consecutive fours.
-    pub fn check(&mut self, square: Square) -> SamplingProof {
-        if self.search.started.elapsed() >= self.search.time_limit || self.remaining == 0 {
-            return SamplingProof::BudgetExhausted;
-        }
-        if self.search.threats.wins(self.player) & square.bit() != U256::ZERO {
-            return SamplingProof::NoLossProven;
-        }
-        self.search.threats.change(square, self.player, true);
-        let result = self
-            .search
-            .vcf_attack(self.player.opponent(), 2, &mut self.remaining);
-        self.search.threats.change(square, self.player, false);
-        if self.search.started.elapsed() >= self.search.time_limit {
-            return SamplingProof::BudgetExhausted;
-        }
-        match result {
-            Ok(Some(_)) => SamplingProof::ForcedLoss,
-            Ok(None) if self.remaining != 0 => SamplingProof::NoLossProven,
-            _ => SamplingProof::BudgetExhausted,
-        }
-    }
-}
-
 /// Return an immediate winning move, or the sole square that stops an immediate loss.
 pub fn root_tactical_move(board: &Board) -> Option<Square> {
     if board.outcome().is_some() {

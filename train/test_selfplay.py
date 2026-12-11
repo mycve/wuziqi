@@ -10,12 +10,11 @@ from unittest.mock import Mock
 import torch
 
 from .evaluate import SIMULATIONS, fixtures_for, opening_pairs, paired_score_interval, play_matches, summarize
-from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature, sample_guarded
+from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature
 from .policy import PolicyNetwork, policy_from_weights, policy_planes
 from .replay import Replay, Sample
 from .rules import (
-    CELL_COUNT, EVALUATION_WIDTH, FORCED_LOSS, NO_LOSS_PROVEN,
-    PROOF_EXHAUSTED, SIZE, SYMMETRIES, WIN, Position, Rules, rules_library,
+    CELL_COUNT, EVALUATION_WIDTH, SIZE, SYMMETRIES, WIN, Position, Rules, rules_library,
 )
 from .run_config import EarlyStopConfig, Exploration, RunConfig
 from .selfplay import TrainingPlateau, select_openings
@@ -273,27 +272,6 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(sum(stone != 0 for stone in sample.stones), len(opening))
         self.assertEqual(sample.visits, tuple(int(move == 4) for move in range(CELL_COUNT)))
 
-    def test_sampling_proves_a_loss_and_can_keep_the_original_on_timeout(self) -> None:
-        library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
-        if not library.is_file():
-            self.skipTest("build the rules library with cargo build --release -p wuziqi-rules")
-        moves = [0, SIZE, 1, SIZE + 2, 2, SIZE + 4, 3]
-        with Rules(library, 1) as rules:
-            self.assertEqual(
-                rules.sampling_proofs(moves, [5, 4]), bytes((FORCED_LOSS, NO_LOSS_PROVEN)),
-            )
-            self.assertEqual(rules.sampling_proofs(moves, [5, 4], micros=0), bytes((2, 2)))
-            position, = rules.positions([(0, moves)])
-            root = SearchRoot(0, position, Random(42), moves)
-            visits = tuple(20 if i == 5 else 236 if i == 4 else 0 for i in range(CELL_COUNT))
-            state = root.rng.getstate()
-            self.assertEqual(sample_guarded(rules, root, 5, visits),
-                             (4, tuple(236 if i == 4 else 0 for i in range(CELL_COUNT))))
-            self.assertEqual(root.rng.getstate(), state)
-            timeout = Mock(spec=Rules)
-            timeout.sampling_proofs.return_value = bytes((FORCED_LOSS, PROOF_EXHAUSTED))
-            self.assertEqual(sample_guarded(timeout, root, 5, visits), (5, visits))
-
     def test_ctypes_batched_results_outlive_the_reusable_buffer(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
         if not library.is_file():
@@ -455,12 +433,12 @@ class LoopTests(unittest.TestCase):
             path = Path(temporary) / "run.toml"
             path.write_text(
                 "[exploration]\ntemperature = 0.9\nroot_temperature_final = 1.3\n"
-                "dirichlet_fraction = 0.5\nvcf_sampling_guard = true\n", encoding="utf-8",
+                "dirichlet_fraction = 0.5\n", encoding="utf-8",
             )
             self.assertEqual(
                 RunConfig.load(path).exploration,
                 Exploration(temperature=0.9, root_temperature_final=1.3,
-                            dirichlet_fraction=0.5, vcf_sampling_guard=True),
+                            dirichlet_fraction=0.5),
             )
             path.write_text("[exploration]\ndirichlet_fraction = 1.1\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "dirichlet_fraction"):
