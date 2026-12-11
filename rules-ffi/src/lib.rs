@@ -6,16 +6,13 @@ use std::ptr;
 use std::slice;
 
 use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE, Square};
-use wuziqi::search::threats::{THREAT_FEATURE_COUNT, ThreatTable};
-use wuziqi::search::{
-    POLICY_WEIGHTS, PolicyPatterns, SamplingProof, SamplingTactics, SparsePolicy,
-    VECTOR_POLICY_WEIGHTS, review_vct, root_tactical_move,
-};
+use wuziqi::search::threats::ThreatTable;
+use wuziqi::search::{SamplingProof, SamplingTactics, review_vct, root_tactical_move};
 use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes};
 
 use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 14;
+const ABI_VERSION: u32 = 15;
 const INVALID_PATH: u8 = 255;
 
 /// Try sampled moves in order, using a shared tactical budget. Input and output
@@ -150,15 +147,12 @@ pub struct RulePosition {
     cells: [u8; CELL_COUNT],
     outcome: u8,
     to_move: u8,
-    required_block: u8,
     codes: [i32; VALUE_WINDOW_COUNT],
-    priors: [f32; CELL_COUNT],
-    threats: [u8; THREAT_FEATURE_COUNT],
 }
 
 const _: () = assert!(
     size_of::<RulePath>() == 180
-        && size_of::<RulePosition>() == 5108
+        && size_of::<RulePosition>() == 4396
         && size_of::<VisitRow>() == 680
 );
 
@@ -166,24 +160,20 @@ const _: () = assert!(
 struct Slot {
     board: Board,
     value_codes: ValueCodes,
-    sparse: Option<SparsePolicy>,
-    value_threats: Option<Box<ThreatTable>>,
+    threats: Option<Box<ThreatTable>>,
 }
 
 impl Slot {
     fn play_path(&mut self, path: &[u8]) -> Option<()> {
         self.board.play_path_with(path, |square, player, placed| {
             self.value_codes.change(square, player, placed);
-            if let Some(policy) = &mut self.sparse {
-                policy.change(square, player, placed);
-            }
-            if let Some(threats) = &mut self.value_threats {
+            if let Some(threats) = &mut self.threats {
                 threats.change(square, player, placed);
             }
         })
     }
 
-    fn position(&self, weights: &[f32], use_threats: bool) -> RulePosition {
+    fn position(&self) -> RulePosition {
         let outcome = match self.board.outcome() {
             None => 0,
             Some(Outcome::Win(Player::Black)) => 1,
@@ -192,31 +182,14 @@ impl Slot {
         };
         let to_move = self.board.to_move();
         let cells = self.board.cells();
-        let sparse = self.sparse.as_ref().filter(|_| outcome == 0);
         RulePosition {
             cells,
             outcome,
             to_move: if to_move == Player::Black { 1 } else { 2 },
-            required_block: sparse
-                .and_then(|policy| policy.required_block(to_move))
-                .unwrap_or(INVALID_PATH),
             codes: if outcome == 0 {
                 self.value_codes.for_player(to_move)
             } else {
                 [0; VALUE_WINDOW_COUNT]
-            },
-            priors: sparse.map_or([0.0; CELL_COUNT], |policy| {
-                policy.priors(&cells, to_move, weights)
-            }),
-            threats: if !use_threats || outcome != 0 {
-                [0; THREAT_FEATURE_COUNT]
-            } else if let Some(policy) = sparse {
-                policy.threat_counts(to_move)
-            } else {
-                self.value_threats
-                    .as_ref()
-                    .expect("Value threat table enabled")
-                    .feature_counts(to_move)
             },
         }
     }
@@ -229,7 +202,7 @@ struct Pending {
 }
 
 fn tactical_candidates(slot: &Slot) -> Option<Vec<u8>> {
-    slot.value_threats
+    slot.threats
         .as_ref()?
         .tactical_candidates(slot.board.to_move())
         .map(|moves| {
@@ -243,8 +216,6 @@ pub struct Rules {
     boards: Vec<Slot>,
     trees: Vec<Tree>,
     pending: Vec<Pending>,
-    weights: Vec<f32>,
-    use_threats: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -263,81 +234,7 @@ pub extern "C" fn wuziqi_rules_create(slots: u32) -> *mut Rules {
         boards,
         trees: Vec::new(),
         pending: Vec::new(),
-        weights: Vec::new(),
-        use_threats: false,
     }))
-}
-
-/// Install one independent sparse policy before searching.
-///
-/// # Safety
-/// The handle must be live and exclusive. Weights must hold `count` readable floats.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wuziqi_sparse_policy(
-    handle: *mut Rules,
-    weights: *const f32,
-    count: u32,
-) -> bool {
-    if handle.is_null()
-        || weights.is_null()
-        || !matches!(count as usize, POLICY_WEIGHTS | VECTOR_POLICY_WEIGHTS)
-    {
-        return false;
-    }
-    let weights = unsafe { slice::from_raw_parts(weights, count as usize) };
-    if weights
-        .iter()
-        .any(|weight| !weight.is_finite() || weight.abs() > 100.0)
-    {
-        return false;
-    }
-    let rules = unsafe { &mut *handle };
-    rules.weights = weights.to_vec();
-    for slot in &mut rules.boards {
-        slot.sparse = Some(SparsePolicy::new(&slot.board));
-        slot.value_threats = None;
-    }
-    true
-}
-
-/// # Safety
-/// The handle must be live and exclusive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wuziqi_value_threats(handle: *mut Rules) {
-    let rules = unsafe { &mut *handle };
-    if !rules.use_threats {
-        for slot in &mut rules.boards {
-            if slot.sparse.is_none() {
-                slot.value_threats = Some(Box::new(ThreatTable::new(&slot.board)));
-            }
-        }
-        rules.use_threats = true;
-    }
-}
-
-/// Calculate the training features from mover-relative cells.
-///
-/// # Safety
-/// Both buffers must hold `count` records and must not overlap.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wuziqi_sparse_patterns(
-    cells: *const [u8; CELL_COUNT],
-    output: *mut [[u16; 4]; CELL_COUNT],
-    count: u32,
-) -> bool {
-    if cells.is_null() || output.is_null() {
-        return false;
-    }
-    let count = count as usize;
-    let cells = unsafe { slice::from_raw_parts(cells, count) };
-    let output = unsafe { slice::from_raw_parts_mut(output, count) };
-    for (cells, row) in cells.iter().zip(output) {
-        if cells.iter().any(|&cell| cell > 2) {
-            return false;
-        }
-        *row = PolicyPatterns::new(cells).relative_codes();
-    }
-    true
 }
 
 /// # Safety
@@ -376,29 +273,21 @@ pub unsafe extern "C" fn wuziqi_rules_batch(
         let position = rules
             .boards
             .get_mut(request.slot as usize)
-            .and_then(|slot| set_path(slot, request, &rules.weights, rules.use_threats));
+            .and_then(|slot| set_path(slot, request));
         result.write(position.unwrap_or(RulePosition {
             cells: [0; CELL_COUNT],
             outcome: INVALID_PATH,
             to_move: 0,
-            required_block: INVALID_PATH,
             codes: [0; VALUE_WINDOW_COUNT],
-            priors: [0.0; CELL_COUNT],
-            threats: [0; THREAT_FEATURE_COUNT],
         }));
     }
     true
 }
 
-fn set_path(
-    slot: &mut Slot,
-    request: &RulePath,
-    weights: &[f32],
-    use_threats: bool,
-) -> Option<RulePosition> {
+fn set_path(slot: &mut Slot, request: &RulePath) -> Option<RulePosition> {
     let path = request.moves.get(..request.len as usize)?;
     slot.play_path(path)?;
-    Some(slot.position(weights, use_threats))
+    Some(slot.position())
 }
 
 /// Start one independent root per requested slot. Each evaluation contains the
@@ -443,7 +332,7 @@ pub unsafe extern "C" fn wuziqi_search_start(
         {
             return false;
         }
-        slot.value_threats
+        slot.threats
             .get_or_insert_with(|| Box::new(ThreatTable::new(&slot.board)));
         let candidates = tactical_candidates(slot);
         let mut tree = Tree::new(
@@ -454,7 +343,7 @@ pub unsafe extern "C" fn wuziqi_search_start(
             candidates.as_deref(),
             parameters,
         );
-        tree.prove_vct(&slot.board, slot.value_threats.as_deref().unwrap(), true);
+        tree.prove_vct(&slot.board, slot.threats.as_deref().unwrap(), true);
         rules.trees.push(tree);
     }
     true
@@ -544,8 +433,8 @@ pub unsafe extern "C" fn wuziqi_search_select(
         }
         if let Some(outcome) = slot.board.outcome() {
             tree.finish_terminal(outcome, slot.board.to_move());
-        } else if !tree.prove_vct(&slot.board, slot.value_threats.as_deref().unwrap(), false) {
-            let position = slot.position(&rules.weights, rules.use_threats);
+        } else if !tree.prove_vct(&slot.board, slot.threats.as_deref().unwrap(), false) {
+            let position = slot.position();
             let pending = Pending {
                 tree: index,
                 cells: position.cells,

@@ -9,7 +9,7 @@ use wuziqi::search::SearchSession;
 use wuziqi::value::{DEFAULT_VALUE_PATH, ValueModel};
 
 const MOVE_TIME: Duration = Duration::from_millis(500);
-const USAGE: &str = "用法：cargo run --release -- [black|white] [--value <value.pt|value.bin>]（默认执黑，使用 Rapfi 蒸馏权重）";
+const USAGE: &str = "用法：cargo run --release -- [black|white] [--value <value.pt>]（默认执黑）";
 
 fn main() -> ExitCode {
     let (human, value_path) = match parse_args(std::env::args_os().skip(1)) {

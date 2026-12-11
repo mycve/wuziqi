@@ -18,22 +18,17 @@ import torch
 from torch.nn import functional as F
 
 from .mcts import Mcts
-from .policy import ConvolutionPolicy, DilatedPolicyNetwork, PolicyNetwork, SplitPolicyNetwork, policy_planes
+from .policy import PolicyNetwork, policy_planes
 from .replay import Replay, Sample, read_samples
-from .rules import CELL_COUNT, SIZE, Rules
+from .rules import CELL_COUNT, Rules
 from .run_config import EarlyStopConfig, RunConfig
 from .selfplay_games import (
     STREAM_GAMES_PER_WORKER, Game, PublishedWeights, collect_games, collect_parallel_games,
     configure_worker, stream_games, summarize_games, write_games,
 )
 from .selfplay_pipeline import SelfplayPipeline, output_lock
-from .sparse_policy import SparsePolicyNetwork
-from .value import (
-    CenteredValueNetwork, D4ValueNetwork, MotifValueNetwork, PointValueNetwork, RegionalValueNetwork,
-    ThreatValueNetwork, ValueNetwork, load_value,
-)
+from .value import ValueNetwork
 
-PolicyModel = ConvolutionPolicy | SparsePolicyNetwork
 RoundMetrics = dict[str, str | int | float | None | dict[str, float | None]]
 
 
@@ -75,7 +70,7 @@ class TrainingPlateau:
 
 
 def batch_losses(
-    policy: PolicyModel, value: ValueNetwork, batch: list[Sample], rules: Rules | None = None,
+    policy: PolicyNetwork, value: ValueNetwork, batch: list[Sample],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     stones = torch.tensor([sample.stones for sample in batch])
     turns = torch.tensor([sample.to_move for sample in batch])
@@ -87,37 +82,22 @@ def batch_losses(
 
     legal = legal.to(device)
     target_policy = target_policy.to(device)
-    if isinstance(policy, SparsePolicyNetwork):
-        if rules is None:
-            raise ValueError("sparse Policy training requires Rust rules")
-        logits = policy(stones, turns, rules)
-    else:
-        planes = policy_planes(stones, turns).to(device)
-        if isinstance(policy, (DilatedPolicyNetwork, SplitPolicyNetwork)):
-            planes = planes.reshape(-1, 2, SIZE, SIZE).contiguous(memory_format=torch.channels_last)
-        logits = policy(planes)
+    logits = policy(policy_planes(stones, turns).to(device))
     move_loss = F.cross_entropy(
         logits.masked_fill(~legal, torch.finfo(logits.dtype).min), target_policy,
     )
-    if isinstance(policy, SplitPolicyNetwork):
-        root_logits = policy.root(planes)
-        root_loss = F.cross_entropy(
-            root_logits.masked_fill(~legal, torch.finfo(root_logits.dtype).min), target_policy,
-        )
-        move_loss = (move_loss + root_loss) / 2
     value_loss = F.cross_entropy(value(value.encode(stones, turns)), wdl.to(device))
     return move_loss, value_loss
 
 
 def train_batch(
-    policy: PolicyModel,
+    policy: PolicyNetwork,
     value: ValueNetwork,
     policy_optimizer: torch.optim.Optimizer,
     value_optimizer: torch.optim.Optimizer,
     batch: list[Sample],
-    rules: Rules | None = None,
 ) -> tuple[float, float]:
-    move_loss, value_loss = batch_losses(policy, value, batch, rules)
+    move_loss, value_loss = batch_losses(policy, value, batch)
     policy_optimizer.zero_grad()
     value_optimizer.zero_grad()
     move_loss.backward()
@@ -132,15 +112,14 @@ def train_batch(
 
 @torch.inference_mode()
 def validate(
-    policy: PolicyModel, value: ValueNetwork, samples: list[Sample], batch_size: int,
-    rules: Rules | None = None,
+    policy: PolicyNetwork, value: ValueNetwork, samples: list[Sample], batch_size: int,
 ) -> tuple[float, float]:
     policy.eval()
     value.eval()
     move_sum = value_sum = 0.0
     for index in range(0, len(samples), batch_size):
         batch = samples[index : index + batch_size]
-        move, wdl = batch_losses(policy, value, batch, rules)
+        move, wdl = batch_losses(policy, value, batch)
         move_sum += move.item() * len(batch)
         value_sum += wdl.item() * len(batch)
     return move_sum / len(samples), value_sum / len(samples)
@@ -193,7 +172,7 @@ def save_round(
     output: Path,
     games: list[Game] | Path,
     metrics: RoundMetrics,
-    policy: PolicyModel,
+    policy: PolicyNetwork,
     value: ValueNetwork,
     policy_optimizer: torch.optim.Optimizer,
     value_optimizer: torch.optim.Optimizer,
@@ -207,8 +186,7 @@ def save_round(
             records.hardlink_to(games)
         else:
             write_games(records, games)
-        weights = policy.weights.detach() if isinstance(policy, SparsePolicyNetwork) else policy.state_dict()
-        torch.save(weights, stage / "policy.pt")
+        torch.save(policy.state_dict(), stage / "policy.pt")
         torch.save(value.state_dict(), stage / "value.pt")
         torch.save(
             {"policy": policy_optimizer.state_dict(), "value": value_optimizer.state_dict()},
@@ -287,40 +265,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
 
     torch.set_num_threads(config.torch_threads)
     torch.manual_seed(config.seed)
-    # Keep the original seed-to-Value initialization across Policy choices.
     policy = PolicyNetwork()
-    if config.motif_value:
-        value = MotifValueNetwork()
-    elif config.d4_value:
-        value = D4ValueNetwork()
-    elif config.point_value:
-        value = PointValueNetwork()
-    elif config.value_threats:
-        value = ThreatValueNetwork()
-    elif config.regional_value:
-        value = RegionalValueNetwork()
-    elif config.center_value:
-        value = CenteredValueNetwork()
-    else:
-        value = ValueNetwork()
-    if config.policy == "cnn32":
-        policy = PolicyNetwork(channels=32)
-    elif config.policy == "cnn_dilated48x8":
-        policy = DilatedPolicyNetwork()
-    elif config.policy in ("cnn_root128", "cnn_d4_root128"):
-        policy = SplitPolicyNetwork(d4=config.policy == "cnn_d4_root128")
-    elif config.policy != "cnn":
-        policy = SparsePolicyNetwork(vector=config.policy == "sparse_vector")
-    if not completed and config.init_checkpoint is not None:
-        try:
-            initial = torch.load(config.init_checkpoint, map_location="cpu", weights_only=True)
-            policy.load_state_dict(initial["policy"])
-            if type(value) is D4ValueNetwork and "d4_invariant" not in initial["value"]:
-                value.initialize_centered(initial["value"])
-            else:
-                value.load_state_dict(initial["value"])
-        except (OSError, KeyError, RuntimeError) as error:
-            parser.error(f"cannot initialize from {config.init_checkpoint}: {error}")
+    value = ValueNetwork()
     if config.training_device == "cuda" and not torch.cuda.is_available():
         parser.error("training_device = cuda requires an available CUDA device")
     inference_policy, inference_value = policy, value
@@ -333,10 +279,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             torch.cuda.set_per_process_memory_fraction(limit / total)
         inference_policy = deepcopy(policy).eval()
         inference_value = deepcopy(value).eval()
-        if isinstance(policy, (DilatedPolicyNetwork, SplitPolicyNetwork)):
-            policy.to(device="cuda", memory_format=torch.channels_last)
-        else:
-            policy.to("cuda")
+        policy.to("cuda")
         value.to("cuda")
         print(f"CUDA 参数更新 | {torch.cuda.get_device_name()}", flush=True)
     policy_optimizer = torch.optim.AdamW(policy.parameters(), lr=0.001)
@@ -353,42 +296,26 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         replay.extend(read_samples(path))
     previous_round = 0
     if completed:
-        previous_round, checkpoint, previous_metrics = completed[-1]
-        same_policy = previous_metrics.get("policy_kind", "cnn") == config.policy
-        if same_policy:
-            if isinstance(policy, SparsePolicyNetwork):
-                policy.load(checkpoint / "policy.pt")
-            else:
-                policy.load_state_dict(torch.load(checkpoint / "policy.pt", map_location="cpu", weights_only=True))
-        elif isinstance(policy, SparsePolicyNetwork) and config.sparse_policy_init is not None:
-            policy.load(config.sparse_policy_init)
-        else:
-            parser.error("use a new output directory when changing Policy; a sparse Policy can also use sparse_policy_init")
-        load_value(checkpoint / "value.pt", value)
+        previous_round, checkpoint, _ = completed[-1]
+        policy.load_state_dict(torch.load(checkpoint / "policy.pt", map_location="cpu", weights_only=True))
+        value.load_state_dict(torch.load(checkpoint / "value.pt", map_location="cpu", weights_only=True))
         optimizer_file = checkpoint / "optimizers.pt"
         if optimizer_file.is_file():
             states = torch.load(optimizer_file, map_location="cpu", weights_only=True)
-            if same_policy:
-                policy_optimizer.load_state_dict(states["policy"])
+            policy_optimizer.load_state_dict(states["policy"])
             value_optimizer.load_state_dict(states["value"])
         else:
             print(f"{checkpoint}: optimizer state unavailable; initializing optimizers", flush=True)
-    elif isinstance(policy, SparsePolicyNetwork) and config.sparse_policy_init is not None:
-        policy.load(config.sparse_policy_init)
 
     with Rules(config.rules_lib, coordinator_slots) as rules, ExitStack() as stack:
         for start in range(0, len(opening_pool), coordinator_slots):
             requests = [(i, list(path)) for i, path in enumerate(opening_pool[start:start + coordinator_slots])]
             if any(position.outcome != "live" for position in rules.positions(requests)):
                 parser.error("opening_pool contains a terminal board")
-        sparse = isinstance(inference_policy, SparsePolicyNetwork)
         if config.training_device == "cuda":
             inference_policy.load_state_dict(policy.state_dict())
             inference_value.load_state_dict(value.state_dict())
-        mcts = Mcts(
-            rules, None if sparse else inference_policy, inference_value, config.exploration,
-            sparse_weights=inference_policy.weights.detach() if sparse else None,
-        )
+        mcts = Mcts(rules, inference_policy, inference_value, config.exploration)
         worker_threads = config.selfplay_worker_threads if workers > 1 else config.torch_threads
         context = get_context("spawn")
         stop = context.Event() if config.async_selfplay else None
@@ -397,9 +324,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             stack.callback(inbox.close)
         published = None
         if config.async_selfplay:
-            seed_policy = inference_policy.weights if sparse else inference_policy.state_dict()
             published = PublishedWeights(
-                context.Value("q", previous_round), seed_policy, inference_value.state_dict(),
+                context.Value("q", previous_round), inference_policy.state_dict(), inference_value.state_dict(),
             )
         executor = stack.enter_context(ProcessPoolExecutor(
             max_workers=workers, mp_context=context,
@@ -504,7 +430,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 if deadline is not None and perf_counter() >= deadline - 1:
                     break
                 batch = replay.sample_batch(rng, config.batch_size)
-                losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch, rules))
+                losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch))
             if not losses:
                 break
             if config.training_device == "cuda":
@@ -557,7 +483,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             if pipeline is not None:
                 metrics["selfplay_during_update_games"] = pipeline.games_received() - games_before_update
             if held_out:
-                val_policy, val_value = validate(policy, value, held_out, config.batch_size, rules)
+                val_policy, val_value = validate(policy, value, held_out, config.batch_size)
                 validation_loss = val_policy + val_value
                 if not isfinite(validation_loss):
                     raise RuntimeError(f"non-finite validation loss: {validation_loss}")
@@ -573,8 +499,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 break
             if pipeline is not None:
                 assert published is not None
-                next_policy = policy.weights if sparse else policy.state_dict()
-                published.publish(index, next_policy, value.state_dict())
+                published.publish(index, policy.state_dict(), value.state_dict())
                 pipeline.committed(index)
             elif config.training_device == "cuda":
                 inference_policy.load_state_dict(policy.state_dict())

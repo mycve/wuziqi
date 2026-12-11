@@ -4,11 +4,7 @@ use std::io::{self, Cursor, Read};
 use repugnant_pickle::{SequenceType, Value, evaluate, ops::PickleOp, parse_ops};
 use zip::ZipArchive;
 
-use super::{
-    ACCUMULATOR, Embedding, GROUPED_EMBEDDING, HIDDEN, OUTPUTS, PATTERNS, THREAT_KINDS, ValueModel,
-    WINDOW_SIZE, features, point,
-};
-use crate::board::{Board, Player};
+use super::{ACCUMULATOR, HIDDEN, OUTPUTS, PATTERNS, ValueModel, WINDOW_SIZE, features};
 
 const MOTIF_RESIDUAL: usize = 16;
 
@@ -160,17 +156,6 @@ impl<'a> Checkpoint<'a> {
         })
     }
 
-    fn has(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
-    }
-
-    fn shape(&self, name: &str) -> io::Result<&[usize]> {
-        self.tensors
-            .get(name)
-            .map(|tensor| tensor.shape.as_slice())
-            .ok_or_else(|| invalid(format!("missing or unsupported PyTorch tensor {name}")))
-    }
-
     fn tensor(&mut self, name: &str, shape: &[usize]) -> io::Result<Vec<f32>> {
         let malformed = || {
             invalid(format!(
@@ -280,109 +265,32 @@ fn motif_rows(weights: &mut Checkpoint<'_>) -> io::Result<Vec<[f32; ACCUMULATOR]
         .collect())
 }
 
-fn scale_rows<const WIDTH: usize>(rows: &mut [[f32; WIDTH]], scale: f32) -> io::Result<()> {
-    for value in rows.iter_mut().flatten() {
-        *value *= scale;
-        if !value.is_finite() {
+pub(super) fn load(bytes: &[u8]) -> io::Result<ValueModel> {
+    let mut checkpoint = Checkpoint::new(bytes)?;
+    let scale = checkpoint.tensor("accumulator_scale", &[])?[0];
+    let mut embedding = motif_rows(&mut checkpoint)?;
+    for weight in embedding.iter_mut().flatten() {
+        *weight *= scale;
+        if !weight.is_finite() {
             return Err(invalid("non-finite folded Value weight"));
         }
     }
-    Ok(())
-}
-
-pub(super) fn load(bytes: &[u8]) -> io::Result<ValueModel> {
-    let mut checkpoint = Checkpoint::new(bytes)?;
-    let width = match checkpoint.shape("hidden.weight")? {
-        [HIDDEN, ACCUMULATOR] => ACCUMULATOR,
-        [HIDDEN, point::WIDTH] => point::WIDTH,
-        _ => return Err(invalid("unsupported Value hidden layer shape")),
-    };
-    let grouped = width == ACCUMULATOR
-        && !checkpoint.has("motif4.weight")
-        && checkpoint.shape("embedding.weight")? == [PATTERNS, GROUPED_EMBEDDING];
-    let centered = checkpoint.has("accumulator_scale");
-    let scale = if centered {
-        checkpoint.tensor("accumulator_scale", &[])?[0]
-    } else {
-        1.0
-    };
-    let mut accumulator_bias = [0.0; ACCUMULATOR];
-    accumulator_bias[..width].copy_from_slice(&checkpoint.tensor("accumulator_bias", &[width])?);
-    let embedding = if width == point::WIDTH {
-        let rows = checkpoint.rows::<{ point::CHANNELS }>("embedding.weight", point::PATTERNS)?;
-        let quantized: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                row.map(|x| {
-                    // PointValueNetwork already quantizes inside PyTorch's forward pass.
-                    (x * 4096.0).round_ties_even().clamp(-32768.0, 32767.0) as i16
-                })
-            })
-            .collect();
-        let embedding: Vec<_> = (0..point::PATTERNS)
-            .map(|code| quantized[canonical(code, 8)])
-            .collect();
-        let empty = point::PointState::new(&Board::default(), &embedding)
-            .accumulator(Player::Black, &[0.0; ACCUMULATOR]);
-        for (bias, value) in accumulator_bias.iter_mut().zip(empty) {
-            *bias -= value;
-        }
-        Embedding::Point(embedding)
-    } else if grouped {
-        let mut rows = checkpoint.rows::<GROUPED_EMBEDDING>("embedding.weight", PATTERNS)?;
-        scale_rows(&mut rows, scale)?;
-        Embedding::Regional(rows)
-    } else {
-        let mut rows = if checkpoint.has("motif4.weight") {
-            motif_rows(&mut checkpoint)?
-        } else {
-            let rows = checkpoint.rows::<ACCUMULATOR>("embedding.weight", PATTERNS)?;
-            if checkpoint.has("d4_invariant") {
-                (0..PATTERNS)
-                    .map(|code| rows[canonical(code, WINDOW_SIZE)])
-                    .collect()
-            } else {
-                rows
-            }
-        };
-        scale_rows(&mut rows, scale)?;
-        Embedding::Global(rows)
-    };
-    if centered && width == ACCUMULATOR {
-        let mut empty = [0.0_f64; ACCUMULATOR];
-        for window in &features().windows {
-            embedding.add(&mut empty, window.border_code, window.region);
-        }
-        for (bias, value) in accumulator_bias.iter_mut().zip(empty) {
-            *bias = (f64::from(*bias) - value) as f32;
+    let mut empty = [0.0_f64; ACCUMULATOR];
+    for window in &features().windows {
+        for (sum, &weight) in empty.iter_mut().zip(&embedding[window.border_code]) {
+            *sum += f64::from(weight);
         }
     }
-    let threat_weights = checkpoint
-        .has("threat_weights")
-        .then(|| {
-            if !grouped {
-                return Err(invalid("threat weights require a regional Value embedding"));
-            }
-            let weights = checkpoint.rows::<GROUPED_EMBEDDING>("threat_weights", THREAT_KINDS)?;
-            Ok(weights.try_into().expect("validated threat dimensions"))
-        })
-        .transpose()?;
-    let weights = checkpoint.tensor("hidden.weight", &[HIDDEN, width])?;
-    let hidden_weight = std::array::from_fn(|col| {
-        std::array::from_fn(|row| {
-            if col < width {
-                weights[row * width + col]
-            } else {
-                0.0
-            }
-        })
-    });
+    let bias = checkpoint.tensor("accumulator_bias", &[ACCUMULATOR])?;
+    let accumulator_bias = std::array::from_fn(|i| (f64::from(bias[i]) - empty[i]) as f32);
+    let weights = checkpoint.tensor("hidden.weight", &[HIDDEN, ACCUMULATOR])?;
+    let hidden_weight =
+        std::array::from_fn(|col| std::array::from_fn(|row| weights[row * ACCUMULATOR + col]));
     if !accumulator_bias.iter().all(|value| value.is_finite()) {
         return Err(invalid("non-finite folded Value accumulator"));
     }
     Ok(ValueModel {
         embedding,
-        threat_weights,
         accumulator_bias,
         hidden_weight,
         hidden_bias: checkpoint

@@ -6,18 +6,15 @@ from threading import get_ident
 
 import torch
 
-from .value import SIZE, THREAT_FEATURE_COUNT, WINDOWS
+from .value import SIZE, WINDOWS
 
 CELL_COUNT = SIZE * SIZE
 VALUE_WINDOW_COUNT = len(WINDOWS)
 EVALUATION_WIDTH = CELL_COUNT + 3
 WIN, DRAW, LOSS = range(3)
 OUTCOMES = ("live", "black", "white", "draw")
-ABI_VERSION = 14
+ABI_VERSION = 15
 NO_LOSS_PROVEN, FORCED_LOSS, PROOF_EXHAUSTED = range(3)
-POLICY_WEIGHTS = (1 << 16) + ((SIZE + 1) // 2) ** 2
-POLICY_EMBEDDING = 8
-VECTOR_POLICY_WEIGHTS = POLICY_WEIGHTS + ((1 << 16) + 2) * POLICY_EMBEDDING
 
 
 def _symmetries() -> list[tuple[int, ...]]:
@@ -51,10 +48,7 @@ class RulePosition(c.Structure):
         ("cells", c.c_uint8 * CELL_COUNT),
         ("outcome", c.c_uint8),
         ("to_move", c.c_uint8),
-        ("required_block", c.c_uint8),
         ("codes", c.c_int32 * VALUE_WINDOW_COUNT),
-        ("priors", c.c_float * CELL_COUNT),
-        ("threats", c.c_uint8 * THREAT_FEATURE_COUNT),
     ]
 
 
@@ -79,9 +73,6 @@ class Position:
     to_move: int
     outcome: str
     value_codes: bytes | None = None
-    sparse_priors: bytes | None = None
-    required_block: int | None = None
-    value_threats: bytes | None = None
 
     def result(self) -> int | None:
         if self.outcome == "live":
@@ -119,7 +110,7 @@ class Rules:
         lib.wuziqi_rules_version.argtypes = ()
         lib.wuziqi_rules_version.restype = c.c_uint32
         layout = c.sizeof(RulePath), c.sizeof(RulePosition), c.sizeof(VisitRow)
-        if lib.wuziqi_rules_version() != ABI_VERSION or layout != (180, 5108, 680):
+        if lib.wuziqi_rules_version() != ABI_VERSION or layout != (180, 4396, 680):
             raise RuntimeError("incompatible Rust rules ABI")
 
         lib.wuziqi_rules_create.argtypes = (c.c_uint32,)
@@ -134,9 +125,8 @@ class Rules:
             c.c_void_p, c.POINTER(RulePath), c.c_void_p, c.c_uint32, c.POINTER(SearchParameters),
         )
         lib.wuziqi_search_start.restype = c.c_bool
-        if root_tactics := getattr(lib, "wuziqi_search_root_tactics", None):
-            root_tactics.argtypes = (c.c_void_p, c.POINTER(c.c_uint8), c.c_uint32)
-            root_tactics.restype = c.c_bool
+        lib.wuziqi_search_root_tactics.argtypes = (c.c_void_p, c.POINTER(c.c_uint8), c.c_uint32)
+        lib.wuziqi_search_root_tactics.restype = c.c_bool
         lib.wuziqi_mcts_vct_stats.argtypes = (c.c_void_p, c.POINTER(c.c_uint32 * 4), c.c_uint32)
         lib.wuziqi_mcts_vct_stats.restype = c.c_bool
         lib.wuziqi_search_select.argtypes = (c.c_void_p, c.POINTER(RulePosition), c.c_uint32)
@@ -145,15 +135,8 @@ class Rules:
         lib.wuziqi_search_submit.restype = c.c_bool
         lib.wuziqi_search_visits.argtypes = (c.c_void_p, c.POINTER(VisitRow), c.c_uint32)
         lib.wuziqi_search_visits.restype = c.c_bool
-        if play_weights := getattr(lib, "wuziqi_search_play_weights", None):
-            play_weights.argtypes = (c.c_void_p, c.POINTER(PlayWeightRow), c.c_uint32)
-            play_weights.restype = c.c_bool
-        lib.wuziqi_sparse_policy.argtypes = (c.c_void_p, c.c_void_p, c.c_uint32)
-        lib.wuziqi_sparse_policy.restype = c.c_bool
-        lib.wuziqi_value_threats.argtypes = (c.c_void_p,)
-        lib.wuziqi_value_threats.restype = None
-        lib.wuziqi_sparse_patterns.argtypes = (c.c_void_p, c.c_void_p, c.c_uint32)
-        lib.wuziqi_sparse_patterns.restype = c.c_bool
+        lib.wuziqi_search_play_weights.argtypes = (c.c_void_p, c.POINTER(PlayWeightRow), c.c_uint32)
+        lib.wuziqi_search_play_weights.restype = c.c_bool
         lib.wuziqi_sampling_proofs.argtypes = (
             c.c_char_p, c.c_uint32, c.c_char_p, c.c_void_p, c.c_uint32,
             c.c_uint8, c.c_uint32, c.c_bool,
@@ -165,8 +148,6 @@ class Rules:
         lib.wuziqi_review_vct.restype = c.c_bool
 
         self._slots = slots
-        self._sparse = False
-        self._value_threats = False
         self._requests = (RulePath * slots)()
         self._results = (RulePosition * slots)()
         self._visits = (VisitRow * slots)()
@@ -221,24 +202,9 @@ class Rules:
     def _read_positions(self, count: int) -> list[Position]:
         return [
             Position(bytes(row.cells), row.to_move, OUTCOMES[row.outcome],
-                     bytes(row.codes) if row.outcome == 0 else None,
-                     bytes(row.priors) if self._sparse and row.outcome == 0 else None,
-                     row.required_block if row.required_block < CELL_COUNT else None,
-                     bytes(row.threats) if self._value_threats and row.outcome == 0 else None)
+                     bytes(row.codes) if row.outcome == 0 else None)
             for row in self._result_rows[:count]
         ]
-
-    def enable_sparse(self, weights: torch.Tensor) -> None:
-        if weights.numel() not in (POLICY_WEIGHTS, VECTOR_POLICY_WEIGHTS):
-            raise ValueError("invalid sparse Policy weight count")
-        weights = weights.to(device="cpu", dtype=torch.float32).contiguous()
-        if not self._lib.wuziqi_sparse_policy(self._open_handle(), weights.data_ptr(), weights.numel()):
-            raise ValueError("Rust rejected the sparse Policy weights")
-        self._sparse = True
-
-    def enable_value_threats(self) -> None:
-        self._lib.wuziqi_value_threats(self._open_handle())
-        self._value_threats = True
 
     def sampling_proofs(
         self, path: list[int], candidates: list[int], *, nodes: int = 24, micros: int = 1000,
@@ -271,16 +237,6 @@ class Rules:
             result.verification_nodes,
         )
 
-    def sparse_patterns(self, cells: torch.Tensor) -> torch.Tensor:
-        self._open_handle()
-        if cells.ndim != 2 or cells.shape[1] != CELL_COUNT:
-            raise ValueError("expected a batch of mover-relative boards")
-        cells = cells.to(device="cpu", dtype=torch.uint8).contiguous()
-        output = torch.empty((len(cells), CELL_COUNT, 4), dtype=torch.uint16)
-        if not self._lib.wuziqi_sparse_patterns(cells.data_ptr(), output.data_ptr(), len(cells)):
-            raise ValueError("Rust rejected the sparse Policy training boards")
-        return output.long()
-
     def positions(self, requests: list[tuple[int, list[int]]]) -> list[Position]:
         handle = self._open_handle()
         if not requests:
@@ -307,10 +263,7 @@ class Rules:
     def search_root_tactics(self, roots: int) -> list[int | None]:
         if not 0 <= roots <= self._slots:
             raise ValueError("invalid root count")
-        query = getattr(self._lib, "wuziqi_search_root_tactics", None)
-        if query is None:
-            raise RuntimeError("rebuild wuziqi-rules to enable root tactics")
-        if not query(self._open_handle(), self._tactical_actions, roots):
+        if not self._lib.wuziqi_search_root_tactics(self._open_handle(), self._tactical_actions, roots):
             raise RuntimeError("Rust failed to evaluate root tactics")
         return [None if cell >= CELL_COUNT else cell for cell in self._tactical_actions[:roots]]
 
@@ -344,9 +297,6 @@ class Rules:
     def search_play_weights(self, roots: int) -> list[tuple[float, ...]]:
         if not 0 <= roots <= self._slots:
             raise ValueError("invalid number of PUCT roots")
-        query = getattr(self._lib, "wuziqi_search_play_weights", None)
-        if query is None:
-            raise RuntimeError("rebuild wuziqi-rules for KataGomo-style root selection")
-        if not query(self._open_handle(), self._play_weights, roots):
+        if not self._lib.wuziqi_search_play_weights(self._open_handle(), self._play_weights, roots):
             raise RuntimeError("Rust PUCT has no completed search for these roots")
         return [tuple(row) for row in self._play_weights[:roots]]

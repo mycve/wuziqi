@@ -15,11 +15,6 @@ const LINES: [U256; LINE_COUNT] = five_cell_lines();
 static SQUARE_LINES: [[u16; LINKS_PER_SQUARE]; CELL_COUNT] = lines_by_square();
 const SORT_TIES: [u32; CELL_COUNT] = sort_ties();
 pub(super) type Priorities = [i32; CELL_COUNT];
-pub const THREAT_KINDS: usize = 4;
-pub const THREAT_REGIONS: usize = 9;
-pub const THREAT_FEATURE_COUNT: usize = THREAT_KINDS * THREAT_REGIONS;
-pub(crate) const REGION_MASKS: [U256; THREAT_REGIONS] = region_masks();
-
 const fn sort_ties() -> [u32; CELL_COUNT] {
     let mut keys = [0; CELL_COUNT];
     let mut cell = 0;
@@ -29,29 +24,6 @@ const fn sort_ties() -> [u32; CELL_COUNT] {
         cell += 1;
     }
     keys
-}
-
-const fn region_masks() -> [U256; THREAT_REGIONS] {
-    let mut words = [[0_u128; 2]; THREAT_REGIONS];
-    let mut cell = 0;
-    while cell < CELL_COUNT {
-        let row = cell / SIZE;
-        let col = cell % SIZE;
-        let region = 3 * region_axis(row) + region_axis(col);
-        words[region][cell / 128] |= 1 << (cell % 128);
-        cell += 1;
-    }
-    let mut masks = [U256::ZERO; THREAT_REGIONS];
-    let mut region = 0;
-    while region < THREAT_REGIONS {
-        masks[region] = U256::from_words(words[region][1], words[region][0]);
-        region += 1;
-    }
-    masks
-}
-
-const fn region_axis(coordinate: usize) -> usize {
-    (coordinate >= 4) as usize + (coordinate >= 9) as usize
 }
 
 const fn five_cell_lines() -> [U256; LINE_COUNT] {
@@ -240,25 +212,6 @@ impl ThreatTable {
         }
     }
 
-    pub(crate) fn feature_bits(&self, player: Player) -> [U256; THREAT_KINDS] {
-        let opponent = player.opponent();
-        [
-            self.wins(player),
-            self.fours(player),
-            self.wins(opponent),
-            self.fours(opponent),
-        ]
-    }
-
-    pub fn feature_counts(&self, player: Player) -> [u8; THREAT_FEATURE_COUNT] {
-        let bits = self.feature_bits(player);
-        std::array::from_fn(|index| {
-            (REGION_MASKS[index / THREAT_KINDS] & bits[index % THREAT_KINDS]).count_ones() as u8
-        })
-    }
-
-    /// Winning points made by playing a candidate when there are no existing
-    /// winning points. Every contributing five-window must cross the move.
     pub(super) fn wins_created_by(&self, square: Square, player: Player) -> U256 {
         let stones = 3 << (4 * player as usize);
         let empty_after = self.empty & !square.bit();

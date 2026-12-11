@@ -1,8 +1,8 @@
-output = "target/alphazero-d4-scratch"
+output = "target/alphazero-motif-cnn32-local"
 resume = true
 async_selfplay = true
-policy = "cnn_d4_root128"
-d4_value = true
+policy = "cnn32"
+motif_value = true
 training_device = "cuda"
 opening_fraction = 0.0
 seed = 42

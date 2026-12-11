@@ -61,7 +61,6 @@ pub(super) fn update_global(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::Embedding;
 
     #[test]
     fn avx_matches_portable_operation_order() {
@@ -73,16 +72,14 @@ mod tests {
             std::array::from_fn(|j| ((i * 19 + j * 3) % 101) as f32 / 71.0 - 0.7)
         });
         let inputs: [f32; ACCUMULATOR] = std::array::from_fn(|i| (i * 7 % 57) as f32 / 63.0);
-        for width in [crate::value::point::WIDTH, ACCUMULATOR] {
-            let mut expected = [-0.0; HIDDEN];
-            for (&value, row) in inputs[..width].iter().zip(&weights) {
-                for (sum, weight) in expected.iter_mut().zip(row) {
-                    *sum += weight * value;
-                }
+        let mut expected = [-0.0; HIDDEN];
+        for (&value, row) in inputs.iter().zip(&weights) {
+            for (sum, weight) in expected.iter_mut().zip(row) {
+                *sum += weight * value;
             }
-            let actual = unsafe { hidden(&inputs[..width], &weights) };
-            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
         }
+        let actual = unsafe { hidden(&inputs, &weights) };
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
 
         let rows: Vec<_> = (0..96)
             .map(|i| std::array::from_fn(|j| ((i * 7 + j * 13) % 91) as f32 / 53.0))
@@ -107,7 +104,6 @@ mod tests {
         ];
         let digits = [2, 1];
         unsafe { update_global(&rows, &mut avx_codes, &mut avx_sums, &links, digits) };
-        let embedding = Embedding::Global(rows);
         for link in links {
             for ((code, sum), digit) in portable_codes[link.window]
                 .iter_mut()
@@ -116,7 +112,9 @@ mod tests {
             {
                 let old = *code;
                 *code += digit * link.place;
-                embedding.change(sum, old, *code, 0);
+                for ((slot, old), new) in sum.iter_mut().zip(&rows[old]).zip(&rows[*code]) {
+                    *slot += new - old;
+                }
             }
         }
         assert_eq!(avx_codes, portable_codes);

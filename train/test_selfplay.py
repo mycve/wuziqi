@@ -12,26 +12,25 @@ import torch
 
 from .evaluate import SIMULATIONS, fixtures_for, opening_pairs, paired_score_interval, play_matches, summarize
 from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature, sample_guarded
-from .policy import DilatedPolicyNetwork, PolicyNetwork, SplitPolicyNetwork, policy_from_weights, policy_planes
+from .policy import PolicyNetwork, policy_from_weights, policy_planes
 from .replay import Replay, Sample
 from .rules import (
-    CELL_COUNT, EVALUATION_WIDTH, FORCED_LOSS, NO_LOSS_PROVEN, POLICY_WEIGHTS,
-    PROOF_EXHAUSTED, SIZE, SYMMETRIES, VECTOR_POLICY_WEIGHTS, WIN, Position, Rules, rules_library,
+    CELL_COUNT, EVALUATION_WIDTH, FORCED_LOSS, NO_LOSS_PROVEN,
+    PROOF_EXHAUSTED, SIZE, SYMMETRIES, WIN, Position, Rules, rules_library,
 )
 from .run_config import EarlyStopConfig, Exploration, RunConfig
-from .selfplay import TrainingPlateau, select_openings, train_batch
+from .selfplay import TrainingPlateau, select_openings
 from .selfplay_games import Game, PublishedWeights, collect_games, write_games
 from .selfplay_pipeline import SelfplayPipeline, output_lock
-from .sparse_policy import SparsePolicyNetwork, logits_for
 from .value import (
-    CenteredValueNetwork, D4ValueNetwork, MotifValueNetwork, ThreatValueNetwork, ValueNetwork,
+    ValueNetwork,
     batch_value_features, clipped_value_activation, value_features, value_from_weights,
 )
 
 
 class MctsTests(unittest.TestCase):
     def test_motif_value_refolds_after_training(self) -> None:
-        model = MotifValueNetwork()
+        model = ValueNetwork()
         board = torch.zeros(CELL_COUNT, dtype=torch.uint8)
         board[[55, 56, 57]] = 1
         board[[69, 83, 85]] = 2
@@ -41,38 +40,16 @@ class MctsTests(unittest.TestCase):
         model(features).square().mean().backward()
         optimizer.step()
         model = value_from_weights(model.state_dict()).eval()
-        self.assertIsInstance(model, MotifValueNetwork)
+        self.assertIsInstance(model, ValueNetwork)
         with torch.inference_mode():
             logits = model(features)
             torch.testing.assert_close(logits, logits[:1].expand_as(logits), atol=1e-6, rtol=0)
-            weights, _ = model.export_accumulator()
-            self.assertTrue(torch.equal(weights, weights[model.reverse_codes]))
             mcts = Mcts(Mock(spec=Rules), PolicyNetwork().eval(), model)
             mcts.prepare_inference()
             torch.testing.assert_close(mcts.value_forward(features), logits, atol=1e-6, rtol=0)
             model.output.bias[0] += 1
             mcts.prepare_inference()
             torch.testing.assert_close(mcts.value_forward(features), model(features), atol=1e-6, rtol=0)
-
-    def test_d4_value_shares_reversed_windows_and_round_trips(self) -> None:
-        model = D4ValueNetwork()
-        model.initialize_centered(CenteredValueNetwork().state_dict())
-        model.eval()
-        board = torch.zeros(CELL_COUNT, dtype=torch.uint8)
-        board[[56, 71, 84]] = 1
-        board[[57, 72, 83]] = 2
-        inputs = torch.stack([board[list(symmetry)] for symmetry in SYMMETRIES])
-        turns = torch.ones(len(inputs), dtype=torch.long)
-        with torch.inference_mode():
-            wdl = model(model.encode(inputs, turns)).softmax(dim=1)
-            torch.testing.assert_close(wdl, wdl[:1].expand_as(wdl), atol=1e-6, rtol=0)
-            weights, bias = model.export_accumulator()
-            self.assertTrue(torch.equal(weights, weights[model.reverse_codes]))
-            restored = value_from_weights(model.state_dict())
-            self.assertIsInstance(restored, D4ValueNetwork)
-            restored_weights, restored_bias = restored.export_accumulator()
-            self.assertTrue(torch.equal(weights, restored_weights))
-            self.assertTrue(torch.equal(bias, restored_bias))
 
     def test_offline_vct_requires_a_verified_attack(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
@@ -156,15 +133,6 @@ class MctsTests(unittest.TestCase):
         self.assertEqual(snapshot_value["weight"].item(), 3)
         torch.testing.assert_close(new_policy["weight"], policy["weight"])
         torch.testing.assert_close(new_value["weight"], value["weight"])
-
-    def test_cpu_value_inference_sums_the_same_embeddings(self) -> None:
-        model = ValueNetwork()
-        generator = torch.Generator().manual_seed(42)
-        positions = torch.randint(4096, (4, 953), generator=generator, dtype=torch.int32)
-        expected = model.sum_embeddings(positions).detach()
-        with torch.inference_mode():
-            actual = model.sum_embeddings(positions)
-        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
     def test_sample_ratio_rounds_up_to_complete_training_batches(self) -> None:
         with TemporaryDirectory() as directory:
@@ -282,29 +250,13 @@ class MctsTests(unittest.TestCase):
 
 
 class RulesTests(unittest.TestCase):
-    def test_vector_policy_matches_python_after_native_play_and_undo(self) -> None:
-        library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
-        if not library.is_file():
-            self.skipTest("build the rules library with cargo build --release -p wuziqi-rules")
-        weights = torch.randn(VECTOR_POLICY_WEIGHTS, generator=torch.Generator().manual_seed(41)) * 0.1
-        with Rules(library, 1) as rules:
-            rules.enable_sparse(weights)
-            for path in ([0, 40, CELL_COUNT - 1], [0, 21], [], [SIZE + 4, 23, 42, 15]):
-                position, = rules.positions([(0, path)])
-                cells = torch.tensor([list(position.stones)], dtype=torch.uint8)
-                relative = (cells == position.to_move).byte() + 2 * (cells == 3 - position.to_move).byte()
-                expected = logits_for(weights, rules.sparse_patterns(relative))
-                expected = expected.masked_fill(cells != 0, -torch.inf).softmax(dim=1).squeeze(0)
-                actual = torch.frombuffer(bytearray(position.sparse_priors), dtype=torch.float32)
-                torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-7)
-
     def test_seeded_opening_only_records_moves_played_by_search(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
         if not library.is_file():
             self.skipTest("build the rules library with cargo build --release -p wuziqi-rules")
         opening = (0, SIZE, 1, SIZE + 2, 2, SIZE + 4, 3, SIZE + 6)
         with Rules(library, 1) as rules:
-            mcts = Mcts(rules, None, ValueNetwork().eval(), sparse_weights=torch.zeros(POLICY_WEIGHTS))
+            mcts = Mcts(rules, PolicyNetwork().eval(), ValueNetwork().eval())
             game, = collect_games(mcts, [42], 8, openings=[opening])
         self.assertEqual(game.moves, [*opening, 4])
         self.assertEqual(game.opening_plies, len(opening))
@@ -333,51 +285,6 @@ class RulesTests(unittest.TestCase):
             timeout.sampling_proofs.return_value = bytes((FORCED_LOSS, PROOF_EXHAUSTED))
             self.assertEqual(sample_guarded(timeout, root, 5, visits), (5, visits))
 
-    def test_sparse_training_refreshes_native_priors_on_reusing_a_board(self) -> None:
-        library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
-        if not library.is_file():
-            self.skipTest("build the rules library with cargo build --release -p wuziqi-rules")
-        policy, value = SparsePolicyNetwork(), ValueNetwork()
-        policy_optimizer = torch.optim.AdamW(policy.parameters())
-        value_optimizer = torch.optim.AdamW(value.parameters())
-        center = CELL_COUNT // 2
-        visits = tuple(256 if index == center else 0 for index in range(CELL_COUNT))
-        sample = Sample((0,) * CELL_COUNT, 1, visits, WIN)
-        with Rules(library, 1) as rules:
-            mcts = Mcts(rules, None, value, sparse_weights=policy.weights.detach())
-            before, = rules.positions([(0, [])])
-            train_batch(policy, value, policy_optimizer, value_optimizer, [sample], rules)
-            mcts.prepare_inference()
-            after, = rules.positions([(0, [])])
-        previous = torch.frombuffer(bytearray(before.sparse_priors), dtype=torch.float32)
-        updated = torch.frombuffer(bytearray(after.sparse_priors), dtype=torch.float32)
-        self.assertGreater(updated[center], previous[center])
-
-    def test_sparse_policy_matches_full_encoding_and_reuses_forced_defense(self) -> None:
-        library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
-        if not library.is_file():
-            self.skipTest("build the rules library with cargo build --release -p wuziqi-rules")
-        weights = torch.randn(POLICY_WEIGHTS, generator=torch.Generator().manual_seed(24)) * 0.1
-        with Rules(library, 1) as rules:
-            rules.enable_sparse(weights)
-            for moves in ([0, 40, CELL_COUNT - 1], [0, 41], [], [SIZE + 4, 23, 42, 15]):
-                position, = rules.positions([(0, moves)])
-                cells = torch.tensor([list(position.stones)], dtype=torch.uint8)
-                relative = (cells == position.to_move).byte() + 2 * (cells == 3 - position.to_move).byte()
-                expected = logits_for(weights, rules.sparse_patterns(relative))
-                expected = expected.masked_fill(cells != 0, -torch.inf).softmax(dim=1).squeeze(0)
-                actual = torch.frombuffer(bytearray(position.sparse_priors), dtype=torch.float32)
-                torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
-            threat = [0, SIZE, 1, SIZE + 2, 2, SIZE + 4, 3]
-            position, = rules.positions([(0, threat)])
-            self.assertEqual(position.required_block, 4)
-            self.assertGreater(torch.frombuffer(bytearray(position.sparse_priors), dtype=torch.float32)[4], 0.99)
-            position, = rules.positions([(0, threat + [4])])
-            self.assertIsNone(position.required_block)
-            position, = rules.positions([(0, [0, SIZE, 1, SIZE + 1, 2, SIZE + 2, 3, SIZE + 3])])
-            self.assertIsNone(position.required_block)
-            self.assertGreater(torch.frombuffer(bytearray(position.sparse_priors), dtype=torch.float32)[4], 0.99)
-
     def test_ctypes_batched_results_outlive_the_reusable_buffer(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
         if not library.is_file():
@@ -404,20 +311,6 @@ class RulesTests(unittest.TestCase):
                 for position in rules.positions(list(enumerate(paths))):
                     codes = torch.frombuffer(bytearray(position.value_codes), dtype=torch.int32)
                     self.assertEqual(codes.tolist(), value_features(position.stones, position.to_move))
-
-    def test_rust_threat_counts_match_python_after_branching(self) -> None:
-        library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
-        if not library.is_file():
-            self.skipTest("build the rules library with cargo build --release -p wuziqi-rules")
-        model = ThreatValueNetwork()
-        path = [82, 0, 83, 2, 85, 4, 86, 6, 58, 8, 71, 10, 97, 12, 110]
-        with Rules(library, 1) as rules:
-            rules.enable_value_threats()
-            for moves in (path, path[:-1], path[:-2] + [109], path[:6], []):
-                position, = rules.positions([(0, moves)])
-                counts = model.threat_counts(torch.tensor([list(position.stones)]), torch.tensor([position.to_move]))
-                self.assertEqual(list(position.value_threats), counts[0].tolist())
-                self.assertEqual(bool(counts.any()), len(moves) >= 6)
 
     def test_rust_puct_batches_live_leaves_and_caches_terminal_leaves(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
@@ -448,69 +341,15 @@ class SupervisionTests(unittest.TestCase):
         torch.testing.assert_close(values.grad, torch.tensor([0.05, 0.05, 1.0, 0.05, 0.05]))
 
     @torch.inference_mode()
-    def test_split_policy_restores_and_uses_distinct_root_and_leaf_priors(self) -> None:
-        policy = policy_from_weights(SplitPolicyNetwork().state_dict()).eval()
-        self.assertIsInstance(policy, SplitPolicyNetwork)
-        mcts = Mcts(Mock(spec=Rules), policy, ValueNetwork().eval())
-        mcts.prepare_inference()
-        stones = bytes([1] + [0] * (CELL_COUNT - 1))
-        position = Position(stones, 2, "live")
-        cells = torch.tensor([list(stones)])
-        planes = policy_planes(cells, torch.tensor([2]))
-        priors = []
-        for root, network in ((False, policy.leaf), (True, policy.root)):
-            output = mcts._evaluate_live([position], root=root)
-            expected = network(planes).masked_fill(cells != 0, -torch.inf).softmax(dim=1)
-            torch.testing.assert_close(output[:, :CELL_COUNT].float(), expected, atol=3e-6, rtol=0)
-            priors.append(output)
-        torch.testing.assert_close(priors[0][:, CELL_COUNT:], priors[1][:, CELL_COUNT:])
-        self.assertFalse(torch.equal(priors[0][:, :CELL_COUNT], priors[1][:, :CELL_COUNT]))
-
-    @torch.inference_mode()
-    def test_dilated_policy_restores_and_shares_one_root_and_leaf_network(self) -> None:
-        policy = DilatedPolicyNetwork().eval()
-        restored = policy_from_weights(policy.state_dict()).eval()
-        self.assertIsInstance(restored, DilatedPolicyNetwork)
-        self.assertEqual(sum(p.numel() for p in restored.parameters()), 61633)
-        self.assertEqual([block.conv[2].dilation[0] for block in restored.trunk[2:]], [1, 2] * 4)
-        mcts = Mcts(Mock(spec=Rules), restored, ValueNetwork().eval())
-        mcts.prepare_inference()
-        stones = bytes([1] + [0] * (CELL_COUNT - 1))
-        position = Position(stones, 2, "live")
-        cells = torch.tensor([list(stones)])
-        expected = policy(policy_planes(cells, torch.tensor([2]))).div(
-            mcts.exploration.nn_policy_temperature
-        ).masked_fill(cells != 0, -torch.inf).softmax(dim=1)
-        for root in (False, True):
-            actual = mcts._evaluate_live([position], root=root)[:, :CELL_COUNT].float()
-            torch.testing.assert_close(actual, expected, rtol=0, atol=3e-6)
-
-    @torch.inference_mode()
     def test_cpu_policy_layout_preserves_move_logits(self) -> None:
         generator = torch.Generator().manual_seed(19)
         planes = torch.rand(16, 2, CELL_COUNT, generator=generator).round()
-        for channels, groups in ((24, 1), (32, 1), (64, 8)):
-            with self.subTest(channels=channels, groups=groups):
-                policy = PolicyNetwork(channels=channels, groups=groups).eval()
-                original = policy(planes)
-                restored = PolicyNetwork.from_weights(policy.state_dict()).eval()
-                optimized = restored.cpu_inference()(planes)
-                self.assertEqual(original.shape, (16, CELL_COUNT))
-                torch.testing.assert_close(optimized, original, rtol=0, atol=3e-6)
-
-    @torch.inference_mode()
-    def test_d4_root_and_leaf_policy_transform_logits_with_the_board(self) -> None:
-        torch.manual_seed(31)
-        policy = policy_from_weights(SplitPolicyNetwork(d4=True).state_dict()).eval()
-        planes = torch.rand(3, 2, CELL_COUNT).round()
-        for network in (policy.leaf, policy.root):
-            fast = network.cpu_inference()
-            reference = network(planes)
-            torch.testing.assert_close(fast(planes), reference, rtol=0, atol=3e-6)
-            for symmetry in SYMMETRIES:
-                expected = reference[:, symmetry]
-                torch.testing.assert_close(network(planes[:, :, symmetry]), expected, rtol=0, atol=3e-6)
-                torch.testing.assert_close(fast(planes[:, :, symmetry]), expected, rtol=0, atol=3e-6)
+        policy = PolicyNetwork().eval()
+        original = policy(planes)
+        restored = policy_from_weights(policy.state_dict()).eval()
+        optimized = restored.cpu_inference()(planes)
+        self.assertEqual(original.shape, (16, CELL_COUNT))
+        torch.testing.assert_close(optimized, original, rtol=0, atol=3e-6)
 
     @torch.inference_mode()
     def test_policy_can_distinguish_a_five_completed_by_the_candidate(self) -> None:

@@ -6,10 +6,10 @@ from time import perf_counter
 
 import torch
 
-from .policy import ConvolutionPolicy, SplitPolicyNetwork, policy_planes
+from .policy import PolicyNetwork, policy_planes
 from .rules import CELL_COUNT, FORCED_LOSS, NO_LOSS_PROVEN, SIZE, Position, Rules, SearchParameters
 from .run_config import Exploration
-from .value import MotifValueNetwork, PointValueNetwork, ThreatValueNetwork, ValueNetwork, batch_value_features
+from .value import ValueNetwork, batch_value_features
 
 
 def katagomo_temperature(plies: int, early: float, late: float, halflife: float) -> float:
@@ -83,21 +83,13 @@ def sample_guarded(
 
 class Mcts:
     def __init__(
-        self, rules: Rules, policy: ConvolutionPolicy | None, value: ValueNetwork,
-        exploration: Exploration | None = Exploration(), *, sparse_weights: torch.Tensor | None = None,
+        self, rules: Rules, policy: PolicyNetwork, value: ValueNetwork,
+        exploration: Exploration | None = Exploration(), *,
         deterministic: bool = False,
     ) -> None:
         self.rules = rules
         self.policy = policy
         self.policy_forward = policy
-        self.root_policy_forward = policy.root if isinstance(policy, SplitPolicyNetwork) else None
-        self.sparse_weights = sparse_weights
-        if (policy is None) == (sparse_weights is None):
-            raise ValueError("choose exactly one Policy")
-        if sparse_weights is not None:
-            rules.enable_sparse(sparse_weights)
-        if isinstance(value, ThreatValueNetwork):
-            rules.enable_value_threats()
         self.value = value
         self.value_forward = value
         self.exploration = (
@@ -107,52 +99,25 @@ class Mcts:
         self.deterministic = deterministic
 
     def prepare_inference(self) -> None:
-        if isinstance(self.value, MotifValueNetwork):
-            self.value_forward = self.value.folded()
-        if self.policy is not None:
-            self.policy_forward = self.policy.cpu_inference()
-            if isinstance(self.policy, SplitPolicyNetwork):
-                self.root_policy_forward = self.policy.root.cpu_inference()
-        elif self.sparse_weights is not None:
-            self.rules.enable_sparse(self.sparse_weights)
+        self.value_forward = self.value.inference()
+        self.policy_forward = self.policy.cpu_inference()
 
-    def _evaluate_live(self, positions: list[Position], *, root: bool = False) -> torch.Tensor:
-        policy_forward = self.root_policy_forward if root and self.root_policy_forward is not None else self.policy_forward
-        temperature = 1.0 if self.exploration is None else self.exploration.nn_policy_temperature
+    def _evaluate_live(self, positions: list[Position]) -> torch.Tensor:
+        cells = bytearray().join(position.stones for position in positions)
+        stones = torch.frombuffer(cells, dtype=torch.uint8).reshape(-1, CELL_COUNT)
+        turns = torch.tensor([position.to_move for position in positions])
+        logits = self.policy_forward(policy_planes(stones, turns))
+        if self.exploration is not None:
+            logits = logits / self.exploration.nn_policy_temperature
+        priors = logits.masked_fill(stones != 0, -torch.inf).softmax(dim=1)
+
         codes = [position.value_codes for position in positions]
-        point_value = isinstance(self.value, PointValueNetwork)
-        threats = [position.value_threats for position in positions] if isinstance(self.value, ThreatValueNetwork) else []
-        if policy_forward is not None or point_value or any(code is None for code in codes + threats):
-            cells = bytearray().join(position.stones for position in positions)
-            stones = torch.frombuffer(cells, dtype=torch.uint8).reshape(-1, CELL_COUNT)
-            turns = torch.tensor([position.to_move for position in positions])
-        if policy_forward is None:
-            priors = torch.frombuffer(
-                bytearray().join(position.sparse_priors for position in positions), dtype=torch.float32,
-            ).reshape(-1, CELL_COUNT)
-            if temperature != 1.0:
-                priors = priors.pow(1 / temperature)
-                priors = priors / priors.sum(dim=1, keepdim=True)
-        else:
-            logits = policy_forward(policy_planes(stones, turns))
-            if temperature != 1.0:
-                logits = logits / temperature
-            priors = logits.masked_fill(stones != 0, -torch.inf).softmax(dim=1)
-        if point_value:
-            features = self.value.encode(stones, turns)
-        elif all(code is not None for code in codes):
+        if all(code is not None for code in codes):
             features = torch.frombuffer(
                 bytearray().join(code for code in codes if code is not None), dtype=torch.int32
             ).reshape(len(positions), -1)
         else:
             features = batch_value_features(stones, turns)
-        if isinstance(self.value, ThreatValueNetwork):
-            if all(row is not None for row in threats):
-                counts = torch.frombuffer(bytearray().join(row for row in threats if row is not None), dtype=torch.uint8)
-                counts = counts.reshape(len(positions), -1)
-            else:
-                counts = self.value.threat_counts(stones, turns)
-            features = torch.cat((features, counts), dim=1)
         wdl = self.value_forward(features).softmax(dim=1)
         return torch.cat((priors, wdl), dim=1).to(dtype=torch.float64)
 
@@ -167,7 +132,7 @@ class Mcts:
             raise ValueError("MCTS requires a live position and at least one simulation")
         if not games:
             return []
-        roots = self._evaluate_live([game.position for game in games], root=True)
+        roots = self._evaluate_live([game.position for game in games])
         explore = self.exploration
         if explore is not None:
             for game, evaluation in zip(games, roots, strict=True):

@@ -9,10 +9,8 @@ use ethnum::U256;
 use crate::board::{Board, CELL_COUNT, Outcome, Player, Square, squares};
 use crate::value::{ValueModel, ValuePosition};
 
-mod sparse_policy;
 pub mod threats;
 mod vct;
-pub use sparse_policy::{POLICY_WEIGHTS, PolicyPatterns, SparsePolicy, VECTOR_POLICY_WEIGHTS};
 use threats::{Priorities, ThreatTable};
 pub use vct::{VctReview, VctWin, review_vct};
 
@@ -360,7 +358,7 @@ pub fn preview_root_candidates(
 ) -> Vec<Square> {
     let mut order = ordered_root_candidates(board);
     let mut threats = ThreatTable::new(board);
-    let mut state = model.position_with_threats(board.clone(), &threats);
+    let mut state = model.position(board.clone());
     if let Some(scores) = probe_root(
         &mut state,
         &mut threats,
@@ -546,7 +544,7 @@ fn search_value(
         search.started = start;
         search.root_worker = worker;
     }
-    let mut state = model.position_with_threats(board.clone(), &search.threats);
+    let mut state = model.position(board.clone());
     let empty = state.board().empty();
     let player = board.to_move();
     let fallback = squares(search.threats.wins(player))
@@ -611,7 +609,7 @@ fn search_value(
 pub fn black_score_history(model: &ValueModel, moves: &[u8]) -> Option<Vec<f32>> {
     let board = Board::default();
     let mut search = Search::new(&board, Duration::MAX, false);
-    let mut state = model.position_with_threats(board, &search.threats);
+    let mut state = model.position(board);
     let mut scores = Vec::with_capacity(moves.len() + 1);
     for cell in std::iter::once(None).chain(moves.iter().copied().map(Some)) {
         if let Some(cell) = cell {
@@ -1236,12 +1234,7 @@ mod tests {
     }
 
     fn neutral_model() -> ValueModel {
-        let mut bytes = b"GOMV".to_vec();
-        for number in [1, SIZE as u32, 6, 4096, 128, 32, 3] {
-            bytes.extend(number.to_le_bytes());
-        }
-        bytes.resize(32 + 4 * (4096 * 128 + 128 + 32 * 128 + 32 + 3 * 32 + 3), 0);
-        ValueModel::from_bytes(&bytes).unwrap()
+        ValueModel::neutral()
     }
 
     #[test]
@@ -1321,7 +1314,7 @@ mod tests {
         let board = position(&[(6, 5), (6, 6), (6, 7)], &[(0, 0), (12, 12)]);
         let model = neutral_model();
         let mut search = search(&board, Duration::from_secs(1));
-        let mut state = model.position_with_threats(board.clone(), &search.threats);
+        let mut state = model.position(board.clone());
         let original_forks = search.threats.fork_defenses(Player::Black);
         assert!(matches!(
             search.defensive_leaf(&mut state, 0, INFINITY),

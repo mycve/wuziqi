@@ -9,11 +9,11 @@ import torch
 from .policy import PolicyNetwork
 from .rules import CELL_COUNT, RulePath, rules_library
 from .selfplay import save_round
-from .value import MotifValueNetwork, ValueNetwork, load_value
+from .value import ValueNetwork, load_value
 
 
 class ValueCheckpointTests(unittest.TestCase):
-    def test_training_round_saves_value_pt_without_binary_export(self) -> None:
+    def test_training_round_saves_pytorch_checkpoints(self) -> None:
         policy, value = PolicyNetwork(), ValueNetwork()
         with TemporaryDirectory() as directory:
             output = Path(directory) / "round-001"
@@ -23,7 +23,10 @@ class ValueCheckpointTests(unittest.TestCase):
             ))
             restored = load_value(output / "value.pt")
             torch.testing.assert_close(restored.output.weight, value.output.weight)
-            self.assertFalse((output / "value.bin").exists())
+            self.assertEqual(
+                {path.name for path in output.iterdir()},
+                {"games.jsonl", "metrics.json", "optimizers.pt", "policy.pt", "value.pt"},
+            )
 
     def test_rust_search_accepts_unexported_motif_checkpoint(self) -> None:
         library = rules_library(Path(__file__).resolve().parents[1] / "target" / "release")
@@ -40,7 +43,7 @@ class ValueCheckpointTests(unittest.TestCase):
             c.c_uint32, c.c_uint8, c.c_uint32, c.c_uint32,
         ]
         search.restype = c.c_bool
-        model = MotifValueNetwork()
+        model = ValueNetwork()
         with torch.no_grad():
             for weight in model.parameters():
                 weight.zero_()

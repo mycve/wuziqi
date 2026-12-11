@@ -166,8 +166,6 @@ def summarize(matches: list[Match]) -> dict:
 def load_engine(rules: Rules, checkpoint: Path, *, exploration: Exploration | None = None) -> Mcts:
     weights = torch.load(checkpoint / "policy.pt", map_location="cpu", weights_only=True)
     value = load_value(checkpoint / "value.pt").eval()
-    if isinstance(weights, torch.Tensor):
-        return Mcts(rules, None, value, exploration, sparse_weights=weights, deterministic=True)
     return Mcts(rules, policy_from_weights(weights).eval(), value, exploration, deterministic=True)
 
 

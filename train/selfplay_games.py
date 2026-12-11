@@ -140,15 +140,12 @@ class PublishedWeights:
 
     @staticmethod
     def _map(weights, fn):
-        return fn(weights) if isinstance(weights, torch.Tensor) else {k: fn(v) for k, v in weights.items()}
+        return {name: fn(tensor) for name, tensor in weights.items()}
 
     @staticmethod
     def _copy(target, source) -> None:
-        if isinstance(target, torch.Tensor):
-            target.copy_(source)
-        else:
-            for key, tensor in target.items():
-                tensor.copy_(source[key])
+        for name, tensor in target.items():
+            tensor.copy_(source[name])
 
     def publish(self, index: int, policy, value) -> None:
         policy = self._map(policy, lambda t: t.detach().cpu())
@@ -177,15 +174,13 @@ def configure_worker(threads: int, stop: Event | None = None, completed=None, pu
 
 def selfplay_weights(mcts: Mcts) -> bytes:
     stream = BytesIO()
-    policy = mcts.policy.state_dict() if mcts.policy is not None else mcts.sparse_weights
-    torch.save((policy, mcts.value.state_dict()), stream)
+    torch.save((mcts.policy.state_dict(), mcts.value.state_dict()), stream)
     return stream.getvalue()
 
 
 def inference_engine(rules: Rules, exploration: Exploration | None, policy_weights, value_weights) -> Mcts:
-    sparse = policy_weights if isinstance(policy_weights, torch.Tensor) else None
-    policy = policy_from_weights(policy_weights).eval() if sparse is None else None
-    return Mcts(rules, policy, value_from_weights(value_weights).eval(), exploration, sparse_weights=sparse)
+    policy = policy_from_weights(policy_weights).eval()
+    return Mcts(rules, policy, value_from_weights(value_weights).eval(), exploration)
 
 
 def play_shard(

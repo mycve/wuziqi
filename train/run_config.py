@@ -65,12 +65,7 @@ class RunConfig:
     output: Path
     rules_lib: Path
     resume: bool = True
-    center_value: bool = False
-    d4_value: bool = False
-    motif_value: bool = False
-    regional_value: bool = False
-    value_threats: bool = False
-    point_value: bool = False
+    motif_value: bool = True
     seed: int = 42
     games: int = 16
     torch_threads: int = 4
@@ -85,9 +80,7 @@ class RunConfig:
     validation_games: int = 8
     max_rounds: int | None = None
     early_stop_start_round: int = 1
-    policy: str = "cnn"
-    init_checkpoint: Path | None = None
-    sparse_policy_init: Path | None = None
+    policy: str = "cnn32"
     max_training_seconds: int | None = None
     training_device: str = "cpu"
     cuda_memory_limit_mb: int | None = None
@@ -123,12 +116,11 @@ class RunConfig:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{key} must be a nonempty path")
             data[key] = (path.resolve().parent / value).resolve()
-        for key in ("init_checkpoint", "sparse_policy_init", "opening_pool"):
-            if key in data:
-                value = data[key]
-                if not isinstance(value, str) or not value:
-                    raise ValueError(f"{key} must be a nonempty path")
-                data[key] = (path.resolve().parent / value).resolve()
+        if "opening_pool" in data:
+            value = data["opening_pool"]
+            if not isinstance(value, str) or not value:
+                raise ValueError("opening_pool must be a nonempty path")
+            data["opening_pool"] = (path.resolve().parent / value).resolve()
 
         config = cls(**data)
         if type(config.resume) is not bool:
@@ -137,29 +129,8 @@ class RunConfig:
             raise ValueError("async_selfplay must be a boolean")
         if config.async_selfplay and config.max_training_seconds is not None:
             raise ValueError("async_selfplay supports max_rounds instead of max_training_seconds")
-        if type(config.center_value) is not bool:
-            raise ValueError("center_value must be a boolean")
-        if type(config.d4_value) is not bool:
-            raise ValueError("d4_value must be a boolean")
-        if type(config.motif_value) is not bool:
-            raise ValueError("motif_value must be a boolean")
-        if config.motif_value and (config.d4_value or config.center_value or config.regional_value
-                                   or config.value_threats or config.point_value):
-            raise ValueError("motif_value cannot be combined with other Value architectures")
-        if config.d4_value and (config.center_value or config.regional_value or config.value_threats or config.point_value):
-            raise ValueError("d4_value cannot be combined with other Value architectures")
-        if type(config.regional_value) is not bool:
-            raise ValueError("regional_value must be a boolean")
-        if type(config.value_threats) is not bool:
-            raise ValueError("value_threats must be a boolean")
-        if type(config.point_value) is not bool:
-            raise ValueError("point_value must be a boolean")
-        if config.point_value and (config.regional_value or config.value_threats or config.center_value):
-            raise ValueError("point_value cannot be combined with other Value architectures")
-        if config.policy not in (
-            "cnn", "cnn32", "cnn_dilated48x8", "cnn_root128", "cnn_d4_root128", "sparse", "sparse_vector",
-        ):
-            raise ValueError("unknown policy architecture")
+        if config.motif_value is not True or config.policy != "cnn32":
+            raise ValueError("training requires motif_value = true and policy = 'cnn32'")
         if config.training_device not in ("cpu", "cuda"):
             raise ValueError('training_device must be "cpu" or "cuda"')
         if config.cuda_memory_limit_mb is not None and (
@@ -172,10 +143,6 @@ class RunConfig:
             raise ValueError("opening_fraction must be between 0 and 1")
         if (config.opening_pool is None) != (config.opening_fraction == 0):
             raise ValueError("opening_pool requires a positive opening_fraction")
-        if config.sparse_policy_init is not None and not config.policy.startswith("sparse"):
-            raise ValueError("sparse_policy_init requires a sparse Policy")
-        if config.init_checkpoint is not None and config.policy.startswith("sparse"):
-            raise ValueError("init_checkpoint requires a CNN Policy")
         if config.max_training_seconds is not None and (
             type(config.max_training_seconds) is not int or config.max_training_seconds < 1
         ):
