@@ -8,7 +8,6 @@ from multiprocessing.synchronize import Event
 from pathlib import Path
 from queue import Empty
 import sys
-from tempfile import mkdtemp
 from threading import Condition, Thread
 from time import perf_counter
 
@@ -109,9 +108,7 @@ class SelfplayPipeline:
         for path in self.folder.iterdir():
             if not path.is_dir() or path.is_symlink():
                 continue
-            if path.name.startswith(".stage-"):
-                self.archive(path)
-            elif path.name.startswith("round-") and path.name[6:].isascii() and path.name[6:].isdigit():
+            if path.name.startswith("round-") and path.name[6:].isascii() and path.name[6:].isdigit():
                 candidates.append((int(path.name[6:]), path))
         for index, path in sorted(candidates):
             if index <= completed:
@@ -119,9 +116,6 @@ class SelfplayPipeline:
                 continue
             metadata_file = path / "metadata.json"
             metadata = json.loads(metadata_file.read_text(encoding="utf-8")) if metadata_file.is_file() else None
-            if metadata is not None and not metadata.get("continuous_selfplay"):
-                self.archive(path)
-                continue
             if index != self.index or self.batch.lengths:
                 raise RuntimeError(f"unexpected pending round {path}")
             self.restore_games(path / "games.jsonl", complete=metadata is not None)
@@ -147,13 +141,9 @@ class SelfplayPipeline:
                             record["opening_plies"], record["source_round"], record["final_source_round"])
                 self.replay.extend(game.samples)
                 self.batch.add(game, record["selfplay_cpu_seconds"])
-                self.batch.previous_elapsed = record.get("selfplay_elapsed_seconds", 0.0)
+                self.batch.previous_elapsed = record["selfplay_elapsed_seconds"]
                 self.received += 1
         self.batch.started = perf_counter()
-
-    def archive(self, path: Path) -> None:
-        archive = Path(mkdtemp(prefix="stale-", dir=self.folder))
-        path.rename(archive / path.name)
 
     @staticmethod
     def remove(path: Path) -> None:

@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 from multiprocessing import get_context
 from queue import Queue
@@ -20,7 +19,7 @@ from .rules import (
 )
 from .run_config import EarlyStopConfig, Exploration, RunConfig
 from .selfplay import TrainingPlateau, select_openings
-from .selfplay_games import Game, PublishedWeights, collect_games, write_games
+from .selfplay_games import Game, PublishedWeights, collect_games
 from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .value import (
     ValueNetwork,
@@ -97,24 +96,6 @@ class MctsTests(unittest.TestCase):
                 self.assertEqual(metadata["latest_source_round"], 2)
                 restored.committed(3)
             self.assertEqual(list((output / "pending").iterdir()), [])
-
-    def test_pipeline_archives_legacy_pending_batches(self) -> None:
-        with TemporaryDirectory() as directory:
-            output = Path(directory)
-            games = [Game([0], "black", [])]
-            for index, source in ((2, 0), (3, 1)):
-                path = output / "pending" / f"round-{index:03d}"
-                path.mkdir(parents=True)
-                write_games(path / "games.jsonl", games)
-                (path / "metadata.json").write_text(json.dumps({"source_round": source}), encoding="utf-8")
-
-            inbox = Queue()
-            with SelfplayPipeline(output, 1, Event(), 1, Replay(8), inbox, []) as pipe:
-                inbox.put((Game([0], "black", [], source_round=1, final_source_round=1), .1))
-                self.assertEqual(pipe.get(2)[1]["source_round"], 1)
-                pipe.committed(2)
-            archived = list((output / "pending").glob("stale-*/round-*/games.jsonl"))
-            self.assertEqual(sorted(path.parent.name for path in archived), ["round-002", "round-003"])
 
     def test_shared_weights_publish_both_models_without_mutating_worker_copies(self) -> None:
         context = get_context("spawn")
