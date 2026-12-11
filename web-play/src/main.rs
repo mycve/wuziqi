@@ -127,6 +127,12 @@ impl From<Option<Outcome>> for Status {
 }
 
 #[derive(Clone, Serialize)]
+struct Mate {
+    winner: Color,
+    plies: u8,
+}
+
+#[derive(Clone, Serialize)]
 struct Reply {
     cell: u8,
     depth: u8,
@@ -135,6 +141,7 @@ struct Reply {
     elapsed_ms: f64,
     threads: u8,
     score: Option<f32>,
+    mate: Option<Mate>,
     vcf_nodes: u64,
     vcf_ms: f64,
     vcf_probes: u64,
@@ -165,6 +172,10 @@ impl Reply {
             score: result
                 .outcome_score()
                 .map(|score| if side == Player::Black { score } else { -score }),
+            mate: result.mate(side).map(|(winner, plies)| Mate {
+                winner: winner.into(),
+                plies,
+            }),
             vcf_nodes: result.vcf_nodes,
             vcf_ms: result.vcf_time.as_secs_f64() * 1000.0,
             vcf_probes: result.vcf_probes,

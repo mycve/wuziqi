@@ -13,7 +13,7 @@ VALUE_WINDOW_COUNT = len(WINDOWS)
 EVALUATION_WIDTH = CELL_COUNT + 3
 WIN, DRAW, LOSS = range(3)
 OUTCOMES = ("live", "black", "white", "draw")
-ABI_VERSION = 12
+ABI_VERSION = 14
 NO_LOSS_PROVEN, FORCED_LOSS, PROOF_EXHAUSTED = range(3)
 POLICY_WEIGHTS = (1 << 16) + ((SIZE + 1) // 2) ** 2
 POLICY_EMBEDDING = 8
@@ -105,6 +105,7 @@ class SearchParameters(c.Structure):
         ("cpuct_visit_offset", c.c_double),
         ("fpu_reduction", c.c_double),
         ("root_fpu_reduction", c.c_double),
+        ("verified_vct", c.c_uint8),
     ]
 
 
@@ -136,6 +137,8 @@ class Rules:
         if root_tactics := getattr(lib, "wuziqi_search_root_tactics", None):
             root_tactics.argtypes = (c.c_void_p, c.POINTER(c.c_uint8), c.c_uint32)
             root_tactics.restype = c.c_bool
+        lib.wuziqi_mcts_vct_stats.argtypes = (c.c_void_p, c.POINTER(c.c_uint32 * 4), c.c_uint32)
+        lib.wuziqi_mcts_vct_stats.restype = c.c_bool
         lib.wuziqi_search_select.argtypes = (c.c_void_p, c.POINTER(RulePosition), c.c_uint32)
         lib.wuziqi_search_select.restype = c.c_int32
         lib.wuziqi_search_submit.argtypes = (c.c_void_p, c.c_void_p, c.c_uint32)
@@ -169,6 +172,7 @@ class Rules:
         self._visits = (VisitRow * slots)()
         self._play_weights = (PlayWeightRow * slots)()
         self._tactical_actions = (c.c_uint8 * slots)()
+        self._vct_stats = ((c.c_uint32 * 4) * slots)()
         self._request_rows = tuple(self._requests)
         self._result_rows = tuple(self._results)
         self._moves_buffers = tuple(c.addressof(row) + RulePath.moves.offset for row in self._request_rows)
@@ -309,6 +313,14 @@ class Rules:
         if not query(self._open_handle(), self._tactical_actions, roots):
             raise RuntimeError("Rust failed to evaluate root tactics")
         return [None if cell >= CELL_COUNT else cell for cell in self._tactical_actions[:roots]]
+
+    def search_vct_stats(self, roots: int) -> list[tuple[int, int, int, int]]:
+        if not 0 <= roots <= self._slots:
+            raise ValueError("invalid VCT stats count")
+        if not self._lib.wuziqi_mcts_vct_stats(self._open_handle(), self._vct_stats, roots):
+            raise RuntimeError("Rust failed to read MCTS VCT statistics")
+        return [(probes, proofs, solved, visits)
+                for probes, proofs, solved, visits in self._vct_stats[:roots]]
 
     def search_select(self) -> list[Position]:
         count = self._lib.wuziqi_search_select(self._open_handle(), self._results, self._slots)

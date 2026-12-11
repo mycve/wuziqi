@@ -485,44 +485,16 @@ def export_value(model: ValueNetwork, path: Path) -> None:
         data.tofile(outfile)
 
 
-@torch.inference_mode()
-def write_reference(model: ValueNetwork, path: Path) -> None:
-    far = SIZE - 1
-    moves = [
-        (0, 1), (far, far), (4, 4), (4, 5), (0, far), (far, 0), (3, 3),
-        (3, 5), (2, 2), (2, 5), (1, 1), (1, 5), (0, 5), (7, 9), (5, 5),
-    ]
-    stones = [0] * (SIZE * SIZE)
-    player = 1
-    boards, turns = [stones.copy()], [player]
-    for row, col in moves:
-        stones[row * SIZE + col] = player
-        player = 3 - player
-        boards.append(stones.copy())
-        turns.append(player)
-    probabilities = model(model.encode(torch.tensor(boards), torch.tensor(turns))).softmax(dim=-1)
-    with path.open("w", encoding="utf-8") as outfile:
-        for (row, col), wdl in zip([(-1, -1), *moves], probabilities.tolist(), strict=True):
-            outfile.write(f"{row} {col} " + " ".join(f"{p:.9g}" for p in wdl) + "\n")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export the independent WDL network for Rust")
     parser.add_argument("output", type=Path)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--checkpoint", type=Path, help="PyTorch ValueNetwork state_dict")
-    source.add_argument("--seed", type=int, help="seed for an untrained test network")
-    parser.add_argument("--reference", type=Path, help="write a test game's PyTorch WDL")
+    parser.add_argument("--checkpoint", type=Path, required=True, help="PyTorch ValueNetwork state_dict")
     parser.add_argument("--d4", action="store_true", help="export a centered Value with strict D4 symmetry")
     args = parser.parse_args()
 
-    if args.reference is not None and args.output.resolve() == args.reference.resolve():
-        parser.error("output and reference must be different files")
-    if args.seed is not None:
-        torch.manual_seed(args.seed)
-    model = load_value(args.checkpoint) if args.checkpoint is not None else (
-        D4ValueNetwork() if args.d4 else ValueNetwork()
-    )
+    if args.output.resolve() == args.checkpoint.resolve():
+        parser.error("output and checkpoint must be different files")
+    model = load_value(args.checkpoint)
     if args.d4 and not isinstance(model, D4ValueNetwork):
         if type(model) is not CenteredValueNetwork:
             parser.error("--d4 requires a centered Value checkpoint")
@@ -531,8 +503,6 @@ def main() -> None:
         model = d4_model
     model.eval()
     export_value(model, args.output)
-    if args.reference is not None:
-        write_reference(model, args.reference)
 
 
 if __name__ == "__main__":

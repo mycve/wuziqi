@@ -1,8 +1,8 @@
 # 双路 AMD EPYC 9554 负责自博弈，参数更新使用一张 GPU。
-output = "target/alphazero-motif-cnn-dilated48x8-scratch"
+output = "target/alphazero-motif-cnn32-scratch"
 resume = true
 async_selfplay = true
-policy = "cnn_dilated48x8"
+policy = "cnn32"
 motif_value = true
 training_device = "cuda"
 cuda_memory_limit_mb = 1024

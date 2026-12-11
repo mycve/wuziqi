@@ -15,7 +15,7 @@ use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes};
 
 use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 12;
+const ABI_VERSION: u32 = 14;
 const INVALID_PATH: u8 = 255;
 
 /// Try sampled moves in order, using a shared tactical budget. Input and output
@@ -446,14 +446,40 @@ pub unsafe extern "C" fn wuziqi_search_start(
         slot.value_threats
             .get_or_insert_with(|| Box::new(ThreatTable::new(&slot.board)));
         let candidates = tactical_candidates(slot);
-        rules.trees.push(Tree::new(
+        let mut tree = Tree::new(
             slot_index,
             moves,
             &slot.board.cells(),
             eval,
             candidates.as_deref(),
             parameters,
-        ));
+        );
+        tree.prove_vct(&slot.board, slot.value_threats.as_deref().unwrap(), true);
+        rules.trees.push(tree);
+    }
+    true
+}
+
+/// Return VCT probes, proofs, solved flag, and root simulations for each tree.
+///
+/// # Safety
+/// The handle and output array of `count` records must be valid and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wuziqi_mcts_vct_stats(
+    handle: *const Rules,
+    output: *mut [u32; 4],
+    count: u32,
+) -> bool {
+    if handle.is_null() || output.is_null() {
+        return false;
+    }
+    let rules = unsafe { &*handle };
+    if rules.trees.len() != count as usize || !rules.pending.is_empty() {
+        return false;
+    }
+    let output = unsafe { slice::from_raw_parts_mut(output, count as usize) };
+    for (tree, row) in rules.trees.iter().zip(output) {
+        *row = tree.vct_stats();
     }
     true
 }
@@ -518,7 +544,7 @@ pub unsafe extern "C" fn wuziqi_search_select(
         }
         if let Some(outcome) = slot.board.outcome() {
             tree.finish_terminal(outcome, slot.board.to_move());
-        } else {
+        } else if !tree.prove_vct(&slot.board, slot.value_threats.as_deref().unwrap(), false) {
             let position = slot.position(&rules.weights, rules.use_threats);
             let pending = Pending {
                 tree: index,
@@ -645,6 +671,36 @@ mod tests {
         });
         unsafe { output.set_len(requests.len()) };
         output
+    }
+
+    #[test]
+    fn verified_vct_selects_a_proven_win_before_any_simulation() {
+        let handle = wuziqi_rules_create(1);
+        let root = path(0, &[83, 0, 84, 12, 85, 156]);
+        let mut evaluation = [0.0; puct::WIDTH];
+        evaluation[1] = 1.0;
+        let parameters = SearchParameters {
+            verified_vct: 1,
+            ..SearchParameters::default()
+        };
+        let mut info = [0; 4];
+        let mut result = MaybeUninit::<VisitRow>::uninit();
+        unsafe {
+            assert!(wuziqi_search_start(
+                handle,
+                &root,
+                &evaluation,
+                1,
+                &parameters
+            ));
+            assert!(wuziqi_mcts_vct_stats(handle, &mut info, 1));
+            assert!(wuziqi_search_visits(handle, &mut result, 1));
+            wuziqi_rules_destroy(handle);
+            let result = result.assume_init();
+            assert!(result.greedy == 82 || result.greedy == 86);
+            assert_eq!(result.counts[result.greedy as usize], 1);
+        }
+        assert_eq!(info, [1, 1, 1, 0]);
     }
 
     #[test]

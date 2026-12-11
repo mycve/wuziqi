@@ -51,6 +51,21 @@ impl SearchResult {
         self.score
             .map(|score| (score as f32 / VALUE_SCALE).clamp(-1.0, 1.0))
     }
+
+    /// Return the winning color and distance in plies for a mate score.
+    pub fn mate(&self, side_to_move: Player) -> Option<(Player, u8)> {
+        let score = self.score?;
+        let magnitude = score.unsigned_abs();
+        if !(MATE_THRESHOLD as u32..=MATE as u32).contains(&magnitude) {
+            return None;
+        }
+        let winner = if score > 0 {
+            side_to_move
+        } else {
+            side_to_move.opponent()
+        };
+        Some((winner, (MATE as u32 - magnitude) as u8))
+    }
 }
 
 #[derive(Clone, Copy)]

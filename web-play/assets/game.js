@@ -28,6 +28,8 @@ let human = "black";
 let analysis = false;
 let analysisPaused = false;
 let analysisController = null;
+let analysisReply = null;
+let playController = null;
 let valueLabel = null;
 let defaultMoveTime = 1000;
 let loading = true;
@@ -38,8 +40,14 @@ let scorePly = null;
 
 function drawScores() {
   const scores = game.scores;
-  scoreChart.hidden = !scores?.length;
-  if (!scores?.length) return;
+  const hasMoves = (scores?.length ?? 0) > 1;
+  scoreChart.hidden = !hasMoves;
+  get("score-footer").hidden = !hasMoves;
+  if (!hasMoves) {
+    get("score-rate").textContent = "—";
+    get("score-value").textContent = "";
+    return;
+  }
   const { width, height } = scoreChart.getBoundingClientRect();
   if (!width || !height) return;
   const scale = window.devicePixelRatio || 1;
@@ -52,7 +60,7 @@ function drawScores() {
   const bottom = height - 24;
   const lastPly = scores.length - 1;
   const markedPly = scorePly ?? lastPly;
-  const horizontal = (ply) => left + (right - left) * ply / Math.max(1, lastPly);
+  const horizontal = (ply) => left + (right - left) * (ply - 1) / Math.max(1, lastPly - 1);
   const vertical = (score) => 10 + (bottom - 10) * (1 - score) / 2;
   ctx.font = "11px system-ui";
   ctx.fillStyle = "#50615a";
@@ -66,14 +74,14 @@ function drawScores() {
     ctx.stroke();
     ctx.fillText(percent.format((score + 1) / 2), 2, y);
   }
-  ctx.fillText("0 手", left, height - 9);
-  if (lastPly) {
+  ctx.fillText("1 手", left, height - 9);
+  if (lastPly > 1) {
     ctx.textAlign = "right";
     ctx.fillText(`${lastPly} 手`, right, height - 9);
   }
   ctx.beginPath();
-  ctx.moveTo(horizontal(0), vertical(scores[0]));
-  for (let ply = 1; ply < scores.length; ply += 1) {
+  ctx.moveTo(horizontal(1), vertical(scores[1]));
+  for (let ply = 2; ply < scores.length; ply += 1) {
     ctx.lineTo(horizontal(ply), vertical(scores[ply]));
   }
   ctx.strokeStyle = "#226753";
@@ -102,10 +110,10 @@ function drawScores() {
 
 new ResizeObserver(drawScores).observe(scoreChart);
 scoreChart.addEventListener("pointermove", (event) => {
-  if (!game.scores?.length) return;
+  if ((game.scores?.length ?? 0) < 2) return;
   const bounds = scoreChart.getBoundingClientRect();
   const relative = (event.clientX - bounds.left - chartLeft) / (bounds.width - chartLeft - chartRight);
-  const ply = Math.round(Math.max(0, Math.min(1, relative)) * (game.scores.length - 1));
+  const ply = 1 + Math.round(Math.max(0, Math.min(1, relative)) * (game.scores.length - 2));
   if (ply === scorePly) return;
   scorePly = ply;
   drawScores();
@@ -177,6 +185,7 @@ function render() {
   const moves = request?.moves ?? game.moves;
   const shownHuman = request?.human ?? human;
   const shownAnalysis = request?.analysis ?? analysis;
+  const reply = request ? null : shownAnalysis ? analysisReply : game.reply;
   const pieces = Array(size * size).fill(null);
   moves.forEach((cell, ply) => { pieces[cell] = ply % 2 === 0 ? "black" : "white"; });
   const last = moves.at(-1);
@@ -191,7 +200,7 @@ function render() {
     point.classList.toggle("occupied", Boolean(color));
     point.classList.toggle("last", cell === last);
     point.classList.toggle("winning", !request && game.winning_cells.includes(cell));
-    const suggested = !request && shownAnalysis && game.reply?.cell === cell;
+    const suggested = shownAnalysis && reply?.cell === cell;
     point.classList.toggle("suggested", suggested);
     point.firstElementChild.className = color ? `stone ${color}` : "stone";
     point.tabIndex = cell === focusCell ? 0 : -1;
@@ -216,17 +225,15 @@ function render() {
     statusLabel = `${colorText(game.status)}方连成五子`;
     marker = game.status;
   } else if (shownAnalysis) {
-    status = analysisController ? `正在分析 · ${colorText(game.turn)}方待走` :
-      analysisPaused ? "分析已暂停" : game.reply ? "分析完成" : `${colorText(game.turn)}方待走`;
+    status = `${colorText(game.turn)}方待走`;
+    statusLabel = analysisController ? "正在分析" :
+      analysisPaused ? "分析已暂停" : analysisReply ? "分析完成" : "局面分析";
   } else {
     status = game.turn === human ? "轮到你落子" : "电脑待落子";
   }
   get("status-text").textContent = status;
   get("status-label").textContent = statusLabel;
   get("turn-stone").className = `turn-stone ${marker}`;
-  get("players").hidden = shownAnalysis;
-  get("side-picker").hidden = shownAnalysis;
-  get("move-time-setting").hidden = shownAnalysis;
   get("human-color").textContent = `执${colorText(shownHuman)}`;
   get("engine-color").textContent = `执${colorText(opposite(shownHuman))}`;
   get("human-swatch").className = `swatch ${shownHuman}`;
@@ -234,16 +241,17 @@ function render() {
   get("ply-count").textContent = `${moves.length} 手`;
   get("last-move").textContent = last === undefined ? "—" : coordinate(last);
   get("active-engine").textContent = valueLabel ? `Value · ${valueLabel}` : "";
-  get("search-title").textContent = shownAnalysis ? "局面分析" : "电脑搜索";
-  get("reply-cell-label").textContent = shownAnalysis ? "推荐落点" : "落子";
-  get("analysis-score").hidden = !shownAnalysis;
-  get("reply-budget-row").hidden = shownAnalysis;
-  const reply = request ? null : game.reply;
   get("reply-cell").textContent = reply ? coordinate(reply.cell) : "—";
   get("reply-depth").textContent = reply ? reply.depth : "—";
   get("reply-nodes").textContent = reply ? number.format(reply.nodes) : "—";
+  const mate = reply?.mate;
+  const mateText = mate ? `${colorText(mate.winner)}方必胜 · M${mate.plies}` : "—";
+  const mateField = get("reply-mate");
+  if (mateField.textContent !== mateText) mateField.textContent = mateText;
+  mateField.dataset.found = String(Boolean(mate));
   get("reply-time").textContent = reply ? `${number.format(Math.round(reply.elapsed_ms))} ms` : "—";
-  get("reply-budget").textContent = reply?.time_ms != null ? `${number.format(reply.time_ms)} ms` : "—";
+  get("reply-budget").textContent = shownAnalysis ? "不限" :
+    reply?.time_ms != null ? `${number.format(reply.time_ms)} ms` : "—";
   get("reply-nps").textContent = reply?.elapsed_ms > 0 ?
     number.format(Math.round(reply.nodes * 1000 / reply.elapsed_ms)) : "—";
   get("reply-threads").textContent = reply?.threads ?? "—";
@@ -253,14 +261,13 @@ function render() {
   get("error").hidden = !error;
   restart.disabled = loading || Boolean(request);
   undo.disabled = loading || Boolean(request) || (analysis ? !game.moves.length : lastHumanMove() < 0);
-  moveTime.disabled = loading || Boolean(request) || shownAnalysis;
+  moveTime.disabled = loading || Boolean(request);
   searchThreads.disabled = loading || Boolean(request);
-  analysisMode.disabled = loading || Boolean(request);
+  analysisMode.disabled = loading || (analysis ? Boolean(request) : game.status !== "live");
   analysisMode.setAttribute("aria-pressed", String(shownAnalysis));
-  analysisMode.textContent = shownAnalysis ? "返回人机对弈" : "分析模式";
-  analyze.hidden = !shownAnalysis;
-  analyze.disabled = loading || Boolean(request) || game.status !== "live";
-  analyze.textContent = analysisController ? "暂停分析" : "继续分析";
+  analysisMode.textContent = shownAnalysis ? "结束分析" : "分析当前";
+  analyze.disabled = !shownAnalysis || loading || Boolean(request) || game.status !== "live";
+  analyze.textContent = !shownAnalysis || analysisController ? "暂停分析" : "继续分析";
 }
 
 function stopAnalysis() {
@@ -296,7 +303,7 @@ async function startAnalysis() {
       const lines = pending.split("\n");
       pending = lines.pop();
       for (const line of lines) {
-        if (line.startsWith("data:")) game.reply = JSON.parse(line.slice(5));
+        if (line.startsWith("data:")) analysisReply = JSON.parse(line.slice(5));
       }
       render();
     }
@@ -330,28 +337,39 @@ async function play(next) {
   }
   next.threads = searchThreads.valueAsNumber;
   stopAnalysis();
+  playController?.abort();
+  const controller = new AbortController();
+  playController = controller;
   request = next;
   error = "";
   render();
   try {
     const response = await fetch("/api/play", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next),
+      signal: controller.signal,
     });
     const result = await response.json().catch(() => null);
+    if (playController !== controller) return false;
     if (!response.ok || !result) throw new Error(result?.message ?? "引擎暂时未响应，请重试。");
     game = result;
+    analysisReply = null;
     scorePly = null;
     human = next.human;
     if (analysis !== next.analysis) analysisPaused = false;
     analysis = next.analysis;
     return true;
   } catch (cause) {
-    error = cause instanceof Error ? cause.message : "落子失败，请重试。";
+    if (playController === controller) {
+      error = cause instanceof Error ? cause.message : "落子失败，请重试。";
+    }
     return false;
   } finally {
-    request = null;
-    render();
-    if (!error) void startAnalysis();
+    if (playController === controller) {
+      playController = null;
+      request = null;
+      render();
+      if (!error) void startAnalysis();
+    }
   }
 }
 
@@ -369,7 +387,23 @@ undo.addEventListener("click", async () => {
   const cell = game.moves[previous];
   if (await play({ moves: game.moves.slice(0, previous), human })) returnToBoard(cell);
 });
-analysisMode.addEventListener("click", () => play({ moves: game.moves, human, analysis: !analysis }));
+analysisMode.addEventListener("click", () => {
+  if (analysis) {
+    stopAnalysis();
+    analysis = false;
+    analysisPaused = false;
+    analysisReply = null;
+    render();
+    if (game.status === "live" && game.turn !== human) void play({ moves: game.moves, human });
+  } else if (request) {
+    void play({ moves: request.moves, human: request.human, analysis: true });
+  } else {
+    analysis = true;
+    analysisPaused = false;
+    render();
+    void startAnalysis();
+  }
+});
 analyze.addEventListener("click", () => {
   analysisPaused = Boolean(analysisController);
   if (analysisPaused) {

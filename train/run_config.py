@@ -16,6 +16,7 @@ class Exploration:
     dirichlet_fraction: float = 0.25
     dirichlet_total_concentration: float = 10.83
     vcf_sampling_guard: bool = False
+    mcts_verified_vct: bool = False
     nn_policy_temperature: float = 1.0
     cpuct: float = 1.5
     cpuct_log: float = 0.0
@@ -25,8 +26,9 @@ class Exploration:
     root_fpu_reduction: float | None = None
 
     def __post_init__(self) -> None:
-        if type(self.vcf_sampling_guard) is not bool:
-            raise ValueError("exploration.vcf_sampling_guard must be a boolean")
+        for key in ("vcf_sampling_guard", "mcts_verified_vct"):
+            if type(getattr(self, key)) is not bool:
+                raise ValueError(f"exploration.{key} must be a boolean")
         if type(self.dirichlet_fraction) not in (int, float) or not 0 <= self.dirichlet_fraction <= 1:
             raise ValueError("exploration.dirichlet_fraction must be between 0 and 1")
         for key in ("temperature", "temperature_final", "temperature_halflife_19x19",
@@ -41,31 +43,6 @@ class Exploration:
                 continue
             if type(value) not in (int, float) or not isfinite(value) or value < 0:
                 raise ValueError(f"exploration.{key} must be nonnegative and finite")
-
-
-@dataclass(frozen=True, slots=True)
-class ArenaConfig:
-    pairs: int = 32
-    max_pairs: int = 64
-    time_ms: int = 50
-    workers: int = 8
-    lookback_rounds: int = 4
-    target_score: float = 0.55
-    confidence: float = 0.95
-
-    def __post_init__(self) -> None:
-        for key in ("pairs", "max_pairs", "time_ms", "workers", "lookback_rounds"):
-            value = getattr(self, key)
-            if type(value) is not int or value < 1:
-                raise ValueError(f"arena.{key} must be a positive integer")
-        if not 2 <= self.pairs <= self.max_pairs:
-            raise ValueError("arena requires 2 <= pairs <= max_pairs")
-        if self.time_ms > 2**32 - 1:
-            raise ValueError("arena.time_ms exceeds the Rust time representation")
-        for key in ("target_score", "confidence"):
-            value = getattr(self, key)
-            if type(value) not in (int, float) or not 0.5 < value < 1.0:
-                raise ValueError(f"arena.{key} must be strictly between 0.5 and 1")
 
 
 @dataclass(frozen=True, slots=True)

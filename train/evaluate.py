@@ -10,8 +10,8 @@ import torch
 
 from .mcts import Mcts, SearchRoot
 from .policy import policy_from_weights
-from .rules import Rules
-from .run_config import RunConfig
+from .rules import Rules, SYMMETRIES
+from .run_config import Exploration, RunConfig
 from .value import SIZE, load_value
 
 SIMULATIONS = 128
@@ -48,6 +48,37 @@ def fixtures_for(pairs: int, seed: int) -> list[Fixture]:
         raise ValueError(f"pairs must be between 1 and {len(CENTRAL_OPENINGS)}")
     chosen = Random(f"{seed}:evaluation-openings").sample(CENTRAL_OPENINGS, pairs)
     return paired_openings(chosen)
+
+
+def opening_pairs(count: int, seed: int) -> list[tuple[int, int]]:
+    candidates = list(CENTRAL_OPENINGS)
+    Random(f"{seed}:arena-openings").shuffle(candidates)
+    seen = set()
+    openings = []
+    for black, white in candidates:
+        representative = min((mapping[black], mapping[white]) for mapping in SYMMETRIES)
+        if representative not in seen:
+            seen.add(representative)
+            openings.append((black, white))
+            if len(openings) == count:
+                return openings
+    raise ValueError(f"pairs must be between 1 and {len(openings)} distinct opening symmetries")
+
+
+def paired_score_interval(results: list[tuple[int, int]], confidence: float, seed: int) -> tuple[float, float]:
+    # One observation is the score across both colors of a single opening.
+    counts = [0] * 5
+    for black, white in results:
+        counts[black + white + 2] += 1
+    rng = Random(seed)
+    estimates = []
+    for _ in range(8192):
+        # Jeffreys smoothing also covers pairs with no decisive games.
+        masses = [rng.gammavariate(count + 0.5, 1) for count in counts]
+        estimates.append(sum(index * mass for index, mass in enumerate(masses)) / (4 * sum(masses)))
+    estimates.sort()
+    last = len(estimates) - 1
+    return estimates[int((1 - confidence) * last)], estimates[int(confidence * last)]
 
 
 def paired_openings(openings: list[tuple[int, ...]]) -> list[Fixture]:
@@ -91,6 +122,10 @@ def play_matches(
             (new_turns if root.position.to_move == fixture.new_player else old_turns).append(root)
         for engine, turns in ((new, new_turns), (old, old_turns)):
             if turns:
+                if engine.rules is not rules:
+                    positions = engine.rules.positions([(root.slot, root.moves) for root in turns])
+                    for root, position in zip(turns, positions, strict=True):
+                        root.position = position
                 decisions = engine.search(turns, simulations)
                 for root, (move, _) in zip(turns, decisions, strict=True):
                     root.moves.append(move)
@@ -128,10 +163,12 @@ def summarize(matches: list[Match]) -> dict:
     return results
 
 
-def load_engine(rules: Rules, checkpoint: Path) -> Mcts:
-    policy = policy_from_weights(torch.load(checkpoint / "policy.pt", map_location="cpu", weights_only=True))
-    value = load_value(checkpoint / "value.pt")
-    return Mcts(rules, policy.eval(), value.eval(), exploration=None)
+def load_engine(rules: Rules, checkpoint: Path, *, exploration: Exploration | None = None) -> Mcts:
+    weights = torch.load(checkpoint / "policy.pt", map_location="cpu", weights_only=True)
+    value = load_value(checkpoint / "value.pt").eval()
+    if isinstance(weights, torch.Tensor):
+        return Mcts(rules, None, value, exploration, sparse_weights=weights, deterministic=True)
+    return Mcts(rules, policy_from_weights(weights).eval(), value, exploration, deterministic=True)
 
 
 def main() -> None:
@@ -161,16 +198,26 @@ def main() -> None:
 
     torch.set_num_threads(config.torch_threads)
     parallel = min(args.parallel_games, len(fixtures))
-    with Rules(config.rules_lib, parallel) as rules:
-        old, new = load_engine(rules, args.old), load_engine(rules, args.new)
-        matches = play_matches(old, new, fixtures, parallel)
+    with Rules(config.rules_lib, parallel) as old_rules, Rules(config.rules_lib, parallel) as new_rules:
+        old = load_engine(old_rules, args.old, exploration=config.exploration)
+        new = load_engine(new_rules, args.new, exploration=config.exploration)
+        matches = play_matches(old, new, fixtures, parallel, simulations=config.simulations)
+
+    search_parameters = {
+        name: getattr(config.exploration, name)
+        for name in (
+            "cpuct", "cpuct_log", "cpuct_base", "cpuct_visit_offset", "fpu_reduction", "root_fpu_reduction",
+            "nn_policy_temperature", "root_temperature", "root_temperature_final", "temperature_halflife_19x19",
+        )
+    }
 
     report = {
         "old_checkpoint": str(args.old.resolve()),
         "new_checkpoint": str(args.new.resolve()),
         "pairs": args.pairs,
         "opening_seed": config.seed,
-        "simulations_per_move": SIMULATIONS,
+        "simulations_per_move": config.simulations,
+        "search_parameters": search_parameters,
         "temperature": 0,
         "dirichlet_fraction": 0,
         **summarize(matches),

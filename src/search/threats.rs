@@ -215,6 +215,11 @@ impl ThreatTable {
         self.fours[player as usize].bits
     }
 
+    /// Whether a bounded VCT probe has an immediate win or four to investigate.
+    pub fn has_forcing_attack(&self, player: Player) -> bool {
+        self.wins(player) != U256::ZERO || self.fours(player) != U256::ZERO
+    }
+
     /// Search immediate wins or moves that can avoid a certified loss.
     /// Leave all legal moves available in a forced loss.
     pub fn tactical_candidates(&self, player: Player) -> Option<impl Iterator<Item = Square>> {

@@ -1,6 +1,13 @@
 use std::cmp::Ordering;
+use std::time::Duration;
 
-use wuziqi::board::{CELL_COUNT, Outcome, Player};
+use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE};
+use wuziqi::search::{review_vct, threats::ThreatTable};
+
+const VCT_PROBES_PER_ROOT: u32 = 12;
+const VCT_ROOT_NODES: u32 = 1536;
+const VCT_LEAF_NODES: u32 = 384;
+const VCT_PHASE_TIME: Duration = Duration::from_millis(2);
 
 pub(crate) const WIDTH: usize = CELL_COUNT + 3;
 pub type Evaluation = [f64; WIDTH];
@@ -16,6 +23,7 @@ pub struct SearchParameters {
     pub(crate) cpuct_visit_offset: f64,
     pub(crate) fpu_reduction: f64,
     pub(crate) root_fpu_reduction: f64,
+    pub(crate) verified_vct: u8,
 }
 
 impl Default for SearchParameters {
@@ -27,6 +35,7 @@ impl Default for SearchParameters {
             cpuct_visit_offset: 0.0,
             fpu_reduction: -1.0,
             root_fpu_reduction: -1.0,
+            verified_vct: 0,
         }
     }
 }
@@ -90,12 +99,46 @@ fn bucket(score: f64) -> i32 {
     (50.0 * score).round_ties_even() as i32
 }
 
+#[derive(Clone, Copy)]
+enum Solution {
+    Win { action: u8, plies: u8 },
+    Loss { plies: u8 },
+}
+
+impl Solution {
+    fn estimate(self) -> Estimate {
+        match self {
+            Self::Win { plies, .. } => Estimate {
+                win: 1.0,
+                terminal_plies: Some(plies),
+                ..Estimate::default()
+            },
+            Self::Loss { plies } => Estimate {
+                loss: 1.0,
+                terminal_plies: Some(plies),
+                ..Estimate::default()
+            },
+        }
+    }
+
+    fn for_parent(self, action: u8) -> Self {
+        match self {
+            Self::Win { plies, .. } => Self::Loss { plies: plies + 1 },
+            Self::Loss { plies } => Self::Win {
+                action,
+                plies: plies + 1,
+            },
+        }
+    }
+}
+
 struct Edge {
     action: u8,
     prior: f64,
     child: Option<usize>,
     visits: u32,
     outcome_sum: f64,
+    proof: Option<Solution>,
     terminal_speed_sum: f64,
     outcome: f64,
     outcome_bin: i32,
@@ -110,6 +153,7 @@ impl Edge {
             child: None,
             visits: 0,
             outcome_sum: 0.0,
+            proof: None,
             terminal_speed_sum: 0.0,
             outcome: 0.0,
             outcome_bin: 0,
@@ -130,6 +174,10 @@ impl Edge {
         self.speed = self.terminal_speed_sum / visits;
     }
 
+    fn refuted(&self) -> bool {
+        matches!(self.proof, Some(Solution::Loss { .. }))
+    }
+
     fn rank(&self, exploration: f64) -> Rank {
         let bonus = exploration * self.prior / f64::from(1 + self.visits);
         (
@@ -144,6 +192,8 @@ impl Edge {
 #[derive(Default)]
 struct Node {
     terminal: Option<Estimate>,
+    solution: Option<Solution>,
+    all_legal_moves: bool,
     network_outcome: f64,
     child_outcome_sum: f64,
     visited_policy_mass: f64,
@@ -172,9 +222,37 @@ impl Node {
             }
         }
         Self {
+            all_legal_moves: unvisited.len() == cells.iter().filter(|&&cell| cell == 0).count(),
             network_outcome: evaluation[CELL_COUNT] - evaluation[CELL_COUNT + 2],
             unvisited,
             ..Self::default()
+        }
+    }
+
+    fn has_alternative(&self) -> bool {
+        !self.unvisited.is_empty() || self.edges.iter().any(|edge| !edge.refuted())
+    }
+
+    fn record_proof(&mut self, selected: usize, child: Solution) {
+        let edge = &mut self.edges[selected];
+        let proof = child.for_parent(edge.action);
+        edge.proof = Some(proof);
+        if matches!(proof, Solution::Win { .. }) {
+            self.solution = Some(proof);
+        } else if self.all_legal_moves
+            && self.unvisited.is_empty()
+            && self.edges.iter().all(Edge::refuted)
+        {
+            let plies = self
+                .edges
+                .iter()
+                .filter_map(|edge| match edge.proof {
+                    Some(Solution::Loss { plies }) => Some(plies),
+                    _ => None,
+                })
+                .max()
+                .expect("proved loss has at least one evaluated move");
+            self.solution = Some(Solution::Loss { plies });
         }
     }
 
@@ -223,7 +301,11 @@ impl Node {
                 action,
             )
         });
+        let skip_refuted = parameters.verified_vct != 0 && self.has_alternative();
         for (index, edge) in self.edges.iter().enumerate() {
+            if skip_refuted && edge.refuted() {
+                continue;
+            }
             let rank = edge.rank(exploration);
             if best.is_none_or(|(best_rank, action)| {
                 rank > best_rank || (rank == best_rank && edge.action < action)
@@ -259,6 +341,8 @@ pub(crate) struct Tree {
     nodes: Vec<Node>,
     trail: Vec<(usize, usize)>,
     root_outcome_squares: PlayWeights,
+    vct_probes: u32,
+    vct_proofs: u32,
 }
 
 impl Tree {
@@ -280,7 +364,49 @@ impl Tree {
             nodes: vec![Node::live(cells, evaluation, candidates)],
             trail: Vec::new(),
             root_outcome_squares: [0.0; CELL_COUNT],
+            vct_probes: 0,
+            vct_proofs: 0,
         }
+    }
+
+    pub(crate) fn prove_vct(&mut self, board: &Board, threats: &ThreatTable, root: bool) -> bool {
+        if self.parameters.verified_vct == 0
+            || self.vct_probes >= VCT_PROBES_PER_ROOT
+            || !threats.has_forcing_attack(board.to_move())
+        {
+            return false;
+        }
+        self.vct_probes += 1;
+        let nodes = if root { VCT_ROOT_NODES } else { VCT_LEAF_NODES };
+        let report = review_vct(board, nodes, VCT_PHASE_TIME);
+        let (Some(win), Some(plies)) = (report.candidate, report.verified_plies) else {
+            return false;
+        };
+        let action = (win.first.row() * SIZE + win.first.col()) as u8;
+        let solution = Solution::Win { action, plies };
+        self.vct_proofs += 1;
+        if root {
+            self.nodes[0].solution = Some(solution);
+        } else {
+            self.finish_leaf(
+                Node {
+                    solution: Some(solution),
+                    ..Node::default()
+                },
+                solution.estimate(),
+            );
+        }
+        true
+    }
+
+    pub(crate) fn vct_stats(&self) -> [u32; 4] {
+        let root = &self.nodes[0];
+        let solved = match root.solution {
+            None => 0,
+            Some(Solution::Win { .. }) => 1,
+            Some(Solution::Loss { .. }) => 2,
+        };
+        [self.vct_probes, self.vct_proofs, solved, root.visits]
     }
 
     /// Return the full path for an unseen leaf, or finish a cached terminal simulation.
@@ -290,6 +416,10 @@ impl Tree {
         let mut index = 0;
         loop {
             let node = &mut self.nodes[index];
+            if let Some(solution) = node.solution {
+                self.backup(solution.estimate());
+                return None;
+            }
             if let Some(terminal) = node.terminal {
                 self.backup(terminal);
                 return None;
@@ -338,6 +468,10 @@ impl Tree {
     fn backup(&mut self, mut estimate: Estimate) {
         for &(node, selected) in self.trail.iter().rev() {
             estimate = estimate.for_parent();
+            let child = self.nodes[node].edges[selected].child;
+            if let Some(proof) = child.and_then(|i| self.nodes[i].solution) {
+                self.nodes[node].record_proof(selected, proof);
+            }
             let parent = &mut self.nodes[node];
             if self.parameters.tracks_fpu() {
                 parent.child_outcome_sum += estimate.win - estimate.loss;
@@ -352,12 +486,19 @@ impl Tree {
     }
 
     pub(crate) fn play_weights(&self) -> Option<PlayWeights> {
-        let edges = &self.nodes[0].edges;
-        let peak = f64::from(edges.iter().map(|edge| edge.visits).max()?);
+        let root = &self.nodes[0];
+        let filter = root.edges.iter().any(Edge::refuted) && root.has_alternative();
+        let active = || root.edges.iter().filter(|edge| !filter || !edge.refuted());
+        if matches!(root.solution, Some(Solution::Win { .. })) {
+            return self.visits().map(|row| row.counts.map(f64::from));
+        }
+        let Some(peak) = active().map(|edge| edge.visits).max().map(f64::from) else {
+            return self.visits().map(|row| row.counts.map(f64::from));
+        };
         let mut weights = [0.0; CELL_COUNT];
         let mut confidence = [(0.0, 0.0); CELL_COUNT];
         let mut best: Option<usize> = None;
-        for edge in edges {
+        for edge in active() {
             let action = edge.action as usize;
             let count = f64::from(edge.visits);
             if count == 0.0 {
@@ -380,7 +521,7 @@ impl Tree {
             }
         }
         if let Some(best) = best {
-            for edge in edges {
+            for edge in active() {
                 let action = edge.action as usize;
                 if action == best {
                     continue;
@@ -403,16 +544,36 @@ impl Tree {
     }
 
     pub(crate) fn visits(&self) -> Option<VisitRow> {
-        let edges = &self.nodes[0].edges;
+        let root = &self.nodes[0];
+        let edges = &root.edges;
         let mut counts = [0; CELL_COUNT];
-        for edge in edges {
+        if let Some(Solution::Win { action, .. }) = root.solution {
+            counts[action as usize] = 1;
+            return Some(VisitRow {
+                counts,
+                greedy: u32::from(action),
+            });
+        }
+        let filter = edges.iter().any(Edge::refuted) && root.has_alternative();
+        for edge in edges.iter().filter(|edge| !filter || !edge.refuted()) {
             counts[edge.action as usize] = edge.visits;
         }
-        let greedy = edges.iter().max_by(|a, b| {
-            (a.visits, a.rank(0.0), -(a.action as i16))
-                .partial_cmp(&(b.visits, b.rank(0.0), -(b.action as i16)))
-                .unwrap_or(Ordering::Equal)
-        })?;
+        if filter && counts.iter().all(|&count| count == 0) {
+            let &(action, _) = root.unvisited.last()?;
+            counts[action as usize] = 1;
+            return Some(VisitRow {
+                counts,
+                greedy: u32::from(action),
+            });
+        }
+        let greedy = edges
+            .iter()
+            .filter(|edge| !filter || !edge.refuted())
+            .max_by(|a, b| {
+                (a.visits, a.rank(0.0), -(a.action as i16))
+                    .partial_cmp(&(b.visits, b.rank(0.0), -(b.action as i16)))
+                    .unwrap_or(Ordering::Equal)
+            })?;
         Some(VisitRow {
             counts,
             greedy: greedy.action as u32,
@@ -423,6 +584,38 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vct_refuted_edges_are_skipped_and_partial_move_sets_cannot_prove_loss() {
+        let mut cells = [1; CELL_COUNT];
+        cells[..2].fill(0);
+        let mut evaluation = [0.0; WIDTH];
+        evaluation[0] = 0.9;
+        evaluation[1] = 0.1;
+        let params = SearchParameters {
+            verified_vct: 1,
+            ..SearchParameters::default()
+        };
+        let opponent_win = Solution::Win {
+            action: 4,
+            plies: 3,
+        };
+
+        let mut node = Node::live(&cells, &evaluation, None);
+        let first = node.choose_edge(params, true);
+        assert_eq!(node.edges[first].action, 0);
+        node.record_proof(first, opponent_win);
+        assert!(node.solution.is_none());
+        let second = node.choose_edge(params, true);
+        assert_eq!(node.edges[second].action, 1);
+        node.record_proof(second, opponent_win);
+        assert!(matches!(node.solution, Some(Solution::Loss { plies: 4 })));
+
+        let mut pruned = Node::live(&cells, &evaluation, Some(&[0]));
+        let only = pruned.choose_edge(params, true);
+        pruned.record_proof(only, opponent_win);
+        assert!(pruned.solution.is_none());
+    }
 
     #[test]
     fn losing_node_revisits_a_better_move_before_trying_another() {

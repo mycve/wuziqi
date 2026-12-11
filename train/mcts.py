@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import exp, isfinite, log
 from random import Random
 from time import perf_counter
@@ -85,6 +85,7 @@ class Mcts:
     def __init__(
         self, rules: Rules, policy: ConvolutionPolicy | None, value: ValueNetwork,
         exploration: Exploration | None = Exploration(), *, sparse_weights: torch.Tensor | None = None,
+        deterministic: bool = False,
     ) -> None:
         self.rules = rules
         self.policy = policy
@@ -99,7 +100,11 @@ class Mcts:
             rules.enable_value_threats()
         self.value = value
         self.value_forward = value
-        self.exploration = exploration
+        self.exploration = (
+            replace(exploration, dirichlet_fraction=0.0)
+            if deterministic and exploration is not None else exploration
+        )
+        self.deterministic = deterministic
 
     def prepare_inference(self) -> None:
         if isinstance(self.value, MotifValueNetwork):
@@ -173,26 +178,36 @@ class Mcts:
             explore.cpuct, explore.cpuct_log, explore.cpuct_base, explore.cpuct_visit_offset,
             -1.0 if explore.fpu_reduction is None else explore.fpu_reduction,
             -1.0 if explore.root_fpu_reduction is None else explore.root_fpu_reduction,
+            explore.mcts_verified_vct,
         )
         self.rules.search_start([(game.slot, game.moves) for game in games], roots, parameters)
-        if explore is not None:
+        if explore is not None and not self.deterministic:
             tactics = self.rules.search_root_tactics(len(games))
 
+        verified_vct = explore is not None and explore.mcts_verified_vct
         for iteration in range(simulations):
             if deadline is not None and iteration != 0 and perf_counter() >= deadline:
+                break
+            if verified_vct and all(
+                solved for _, _, solved, _ in self.rules.search_vct_stats(len(games))
+            ):
                 break
             leaves = self.rules.search_select()
             if leaves:
                 self.rules.search_submit(self._evaluate_live(leaves))
 
         visits = self.rules.search_visits(len(games))
-        if explore is None:
+        if explore is None or self.deterministic:
             return visits
         decisions = []
         selection = self.rules.search_play_weights(len(games))
-        for game, (greedy, counts), weights, forced in zip(
-            games, visits, selection, tactics, strict=True,
+        proofs = [row[2] for row in self.rules.search_vct_stats(len(games))] if verified_vct else [0] * len(games)
+        for game, (greedy, counts), weights, forced, proof in zip(
+            games, visits, selection, tactics, proofs, strict=True,
         ):
+            if proof == 1:
+                decisions.append((greedy, counts))
+                continue
             temperature = katagomo_temperature(
                 len(game.moves), explore.temperature, explore.temperature_final, explore.temperature_halflife_19x19,
             )

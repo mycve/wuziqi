@@ -10,8 +10,7 @@ from unittest.mock import Mock
 
 import torch
 
-from .arena import ArenaProgress, ArenaResult, assess, opening_pairs
-from .evaluate import SIMULATIONS, fixtures_for, play_matches, summarize
+from .evaluate import SIMULATIONS, fixtures_for, opening_pairs, paired_score_interval, play_matches, summarize
 from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature, sample_guarded
 from .policy import DilatedPolicyNetwork, PolicyNetwork, SplitPolicyNetwork, policy_from_weights, policy_planes
 from .replay import Replay, Sample
@@ -19,7 +18,7 @@ from .rules import (
     CELL_COUNT, EVALUATION_WIDTH, FORCED_LOSS, NO_LOSS_PROVEN, POLICY_WEIGHTS,
     PROOF_EXHAUSTED, SIZE, SYMMETRIES, VECTOR_POLICY_WEIGHTS, WIN, Position, Rules, rules_library,
 )
-from .run_config import ArenaConfig, EarlyStopConfig, Exploration, RunConfig
+from .run_config import EarlyStopConfig, Exploration, RunConfig
 from .selfplay import TrainingPlateau, select_openings, train_batch
 from .selfplay_games import Game, PublishedWeights, collect_games, write_games
 from .selfplay_pipeline import SelfplayPipeline, output_lock
@@ -220,6 +219,34 @@ class MctsTests(unittest.TestCase):
         self.assertEqual((move, counts[2], counts[7]), (7, 8, 4))
         self.assertEqual(choose_move(2, counts, rng, 0), 2)
         rng.choices.assert_called_once()
+
+    def test_deterministic_mcts_keeps_search_parameters_without_randomizing_moves(self) -> None:
+        exploration = Exploration(
+            cpuct=1.0, cpuct_log=0.45, cpuct_visit_offset=0.01,
+            fpu_reduction=0.2, root_fpu_reduction=0.0, nn_policy_temperature=1.1,
+        )
+        rules = Mock(spec=Rules)
+        rules.search_select.return_value = []
+        counts = (3, 1) + (0,) * (CELL_COUNT - 2)
+        rules.search_visits.return_value = [(0, counts)]
+        mcts = Mcts(rules, PolicyNetwork(), ValueNetwork(), exploration, deterministic=True)
+        priors = [float(CELL_COUNT - move) for move in range(CELL_COUNT)]
+        mcts._evaluate_live = Mock(return_value=torch.tensor([priors + [0.4, 0.2, 0.4]], dtype=torch.float64))
+        rng = Mock(spec=Random)
+        root = SearchRoot(0, Position(bytes(CELL_COUNT), 1, "live"), rng)
+
+        self.assertEqual(mcts.search([root], 4), [(0, counts)])
+
+        _, evaluation, parameters = rules.search_start.call_args.args
+        self.assertEqual((parameters.cpuct, parameters.cpuct_log, parameters.cpuct_visit_offset), (1.0, 0.45, 0.01))
+        self.assertEqual((parameters.fpu_reduction, parameters.root_fpu_reduction), (0.2, 0.0))
+        weights = torch.tensor(priors, dtype=torch.float64).pow(1 / exploration.root_temperature)
+        torch.testing.assert_close(evaluation[0, :CELL_COUNT], weights / weights.sum())
+        self.assertEqual(mcts.exploration.nn_policy_temperature, 1.1)
+        self.assertEqual(exploration.dirichlet_fraction, 0.25)
+        self.assertEqual(rules.search_select.call_count, 4)
+        rules.search_root_tactics.assert_not_called()
+        self.assertEqual(rng.mock_calls, [])
 
     def test_katagomo_temperature_softens_the_leaf_prior_only(self) -> None:
         stones = b"\x01" + bytes(CELL_COUNT - 1)
@@ -610,41 +637,23 @@ class LoopTests(unittest.TestCase):
             [replay.sample(left) for _ in range(10)], [rebuilt.sample(right) for _ in range(10)]
         )
 
-class ArenaTests(unittest.TestCase):
+class EvaluationTests(unittest.TestCase):
     def test_openings_are_distinct_even_after_rotation_and_reflection(self) -> None:
         openings = opening_pairs(64, 42)
         self.assertEqual(openings, opening_pairs(64, 42))
         unique = {min((mapping[a], mapping[b]) for mapping in SYMMETRIES) for a, b in openings}
         self.assertEqual(len(unique), 64)
 
-    def test_paired_evidence_distinguishes_progress_plateau_and_uncertainty(self) -> None:
-        config = ArenaConfig()
-        won = assess([(1, 1)] * 32, config, 42)
-        drawn = assess([(0, 0)] * 32, config, 42)
-        uncertain = assess([(1, 1), (-1, -1)] * 16, config, 42)
-        self.assertEqual((won.decision, drawn.decision, uncertain.decision),
-                         ("above_target", "below_target", "inconclusive"))
-        self.assertEqual(won.score, 1)
-        self.assertGreater(drawn.upper, 0.5)
-        self.assertLess(drawn.upper, config.target_score)
+    def test_paired_intervals_detect_clear_wins_and_keep_uncertainty(self) -> None:
+        win_lower, _ = paired_score_interval([(1, 1)] * 32, 0.975, 42)
+        draw_lower, draw_upper = paired_score_interval([(0, 0)] * 32, 0.975, 42)
+        mixed_lower, mixed_upper = paired_score_interval([(1, 1), (-1, -1)] * 16, 0.975, 42)
+        self.assertGreater(win_lower, 0.55)
+        self.assertLess(draw_lower, 0.5)
+        self.assertGreater(draw_upper, 0.5)
+        self.assertLess(mixed_lower, draw_lower)
+        self.assertGreater(mixed_upper, draw_upper)
 
-    def test_only_consecutive_confirmed_results_count_towards_stopping(self) -> None:
-        config = ArenaConfig()
-        progress = ArenaProgress()
-        first = progress.observe(None, None, config)
-        self.assertEqual((first.reference_round, first.stale_rounds, first.decision),
-                         (None, 0, "pending_history"))
-        for index, pairs in enumerate(([(0, 0)] * 32, [(1, 1), (-1, -1)] * 16,
-                                       [(0, 0)] * 32, [(0, 0)] * 32, [(1, 1)] * 32), start=10):
-            measure = ArenaResult([], pairs, assess(pairs, config, 42), 42, config.time_ms)
-            reference = index - config.lookback_rounds
-            record = progress.observe(reference, measure, config)
-            self.assertEqual(record.reference_round, reference)
-            self.assertEqual(record.stale_rounds, {10: 1, 11: 0, 12: 1, 13: 2, 14: 0}[index])
-        self.assertEqual(record.decision, "above_target")
-
-
-class EvaluationTests(unittest.TestCase):
     def test_fixtures_are_reproducible_and_swap_the_models_on_each_opening(self) -> None:
         fixtures = fixtures_for(16, 42)
         self.assertEqual(fixtures, fixtures_for(16, 42))
