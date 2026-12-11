@@ -15,7 +15,6 @@ class Exploration:
     root_temperature_final: float = 1.2
     dirichlet_fraction: float = 0.25
     dirichlet_total_concentration: float = 10.83
-    mcts_verified_vct: bool = False
     nn_policy_temperature: float = 1.0
     cpuct: float = 1.5
     cpuct_log: float = 0.0
@@ -25,8 +24,6 @@ class Exploration:
     root_fpu_reduction: float | None = None
 
     def __post_init__(self) -> None:
-        if type(self.mcts_verified_vct) is not bool:
-            raise ValueError("exploration.mcts_verified_vct must be a boolean")
         if type(self.dirichlet_fraction) not in (int, float) or not 0 <= self.dirichlet_fraction <= 1:
             raise ValueError("exploration.dirichlet_fraction must be between 0 and 1")
         for key in ("temperature", "temperature_final", "temperature_halflife_19x19",

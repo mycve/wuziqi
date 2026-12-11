@@ -128,17 +128,16 @@ class Mcts:
             explore.cpuct, explore.cpuct_log, explore.cpuct_base, explore.cpuct_visit_offset,
             -1.0 if explore.fpu_reduction is None else explore.fpu_reduction,
             -1.0 if explore.root_fpu_reduction is None else explore.root_fpu_reduction,
-            explore.mcts_verified_vct,
+            True,
         )
         self.rules.search_start([(game.slot, game.moves) for game in games], roots, parameters)
         if explore is not None and not self.deterministic:
             tactics = self.rules.search_root_tactics(len(games))
 
-        verified_vct = explore is not None and explore.mcts_verified_vct
         for iteration in range(simulations):
             if deadline is not None and iteration != 0 and perf_counter() >= deadline:
                 break
-            if verified_vct and all(
+            if explore is not None and all(
                 solved for _, _, solved, _ in self.rules.search_vct_stats(len(games))
             ):
                 break
@@ -151,7 +150,7 @@ class Mcts:
             return visits
         decisions = []
         selection = self.rules.search_play_weights(len(games))
-        proofs = [row[2] for row in self.rules.search_vct_stats(len(games))] if verified_vct else [0] * len(games)
+        proofs = [row[2] for row in self.rules.search_vct_stats(len(games))]
         for game, (greedy, counts), weights, forced, proof in zip(
             games, visits, selection, tactics, proofs, strict=True,
         ):

@@ -138,6 +138,7 @@ class MctsTests(unittest.TestCase):
         rules = Mock(spec=Rules)
         rules.search_select.return_value = []
         rules.search_visits.return_value = [(9, counts), (9, counts)]
+        rules.search_vct_stats.return_value = [(0, 0, 0, 0)] * len(rules.search_visits.return_value)
         weights = tuple(float(move == 9) for move in range(CELL_COUNT))
         rules.search_play_weights.return_value = [weights, weights]
         rules.search_root_tactics.return_value = [4, None]
@@ -162,6 +163,7 @@ class MctsTests(unittest.TestCase):
         rules = Mock(spec=Rules)
         rules.search_select.return_value = []
         rules.search_visits.return_value = [(9, counts)]
+        rules.search_vct_stats.return_value = [(0, 0, 0, 0)] * len(rules.search_visits.return_value)
         rules.search_play_weights.return_value = [counts]
         rules.search_root_tactics.return_value = [None]
         rng = Mock(spec=Random)
@@ -194,6 +196,7 @@ class MctsTests(unittest.TestCase):
         rules.search_select.return_value = []
         counts = (3, 1) + (0,) * (CELL_COUNT - 2)
         rules.search_visits.return_value = [(0, counts)]
+        rules.search_vct_stats.return_value = [(0, 0, 0, 0)] * len(rules.search_visits.return_value)
         mcts = Mcts(rules, PolicyNetwork(), ValueNetwork(), exploration, deterministic=True)
         priors = [float(CELL_COUNT - move) for move in range(CELL_COUNT)]
         mcts._evaluate_live = Mock(return_value=torch.tensor([priors + [0.4, 0.2, 0.4]], dtype=torch.float64))
@@ -203,6 +206,7 @@ class MctsTests(unittest.TestCase):
         self.assertEqual(mcts.search([root], 4), [(0, counts)])
 
         _, evaluation, parameters = rules.search_start.call_args.args
+        self.assertTrue(parameters.verified_vct)
         self.assertEqual((parameters.cpuct, parameters.cpuct_log, parameters.cpuct_visit_offset), (1.0, 0.45, 0.01))
         self.assertEqual((parameters.fpu_reduction, parameters.root_fpu_reduction), (0.2, 0.0))
         weights = torch.tensor(priors, dtype=torch.float64).pow(1 / exploration.root_temperature)
