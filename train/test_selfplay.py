@@ -12,12 +12,12 @@ import torch
 
 from .arena import ArenaProgress, ArenaResult, assess, opening_pairs
 from .evaluate import SIMULATIONS, fixtures_for, play_matches, summarize
-from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature, sample_guarded
+from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature
 from .policy import DilatedPolicyNetwork, PolicyNetwork, SplitPolicyNetwork, policy_from_weights, policy_planes
 from .replay import Replay, Sample
 from .rules import (
     CELL_COUNT, EVALUATION_WIDTH, FORCED_LOSS, NO_LOSS_PROVEN, POLICY_WEIGHTS,
-    PROOF_EXHAUSTED, SIZE, SYMMETRIES, VECTOR_POLICY_WEIGHTS, WIN, Position, Rules, rules_library,
+    SIZE, SYMMETRIES, VECTOR_POLICY_WEIGHTS, WIN, Position, Rules, rules_library,
 )
 from .run_config import ArenaConfig, EarlyStopConfig, Exploration, RunConfig
 from .selfplay import TrainingPlateau, select_openings, train_batch
@@ -191,8 +191,6 @@ class MctsTests(unittest.TestCase):
         rules = Mock(spec=Rules)
         rules.search_select.return_value = []
         rules.search_visits.return_value = [(9, counts), (9, counts)]
-        weights = tuple(float(move == 9) for move in range(CELL_COUNT))
-        rules.search_play_weights.return_value = [weights, weights]
         rules.search_root_tactics.return_value = [4, None]
         position = Position(bytes(CELL_COUNT), 1, "live")
         roots = [SearchRoot(slot, position, Random(42)) for slot in range(2)]
@@ -204,11 +202,9 @@ class MctsTests(unittest.TestCase):
         self.assertEqual(rules.search_select.call_count, 2)
 
         rules.search_root_tactics.reset_mock()
-        rules.search_play_weights.reset_mock()
         mcts.exploration = None
         self.assertEqual(mcts.search(roots, 2), [(9, counts), (9, counts)])
         rules.search_root_tactics.assert_not_called()
-        rules.search_play_weights.assert_not_called()
 
     def test_temperature_transforms_only_the_sampling_weights(self) -> None:
         counts = tuple(8 if move == 2 else 4 if move == 7 else 0 for move in range(CELL_COUNT))
@@ -285,7 +281,7 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(sum(stone != 0 for stone in sample.stones), len(opening))
         self.assertEqual(sample.visits, tuple(int(move == 4) for move in range(CELL_COUNT)))
 
-    def test_sampling_proves_a_loss_and_can_keep_the_original_on_timeout(self) -> None:
+    def test_tactical_proof_distinguishes_a_loss_and_timeout(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
         if not library.is_file():
             self.skipTest("build the rules library with cargo build --release -p wuziqi-rules")
@@ -295,16 +291,6 @@ class RulesTests(unittest.TestCase):
                 rules.sampling_proofs(moves, [5, 4]), bytes((FORCED_LOSS, NO_LOSS_PROVEN)),
             )
             self.assertEqual(rules.sampling_proofs(moves, [5, 4], micros=0), bytes((2, 2)))
-            position, = rules.positions([(0, moves)])
-            root = SearchRoot(0, position, Random(42), moves)
-            visits = tuple(20 if i == 5 else 236 if i == 4 else 0 for i in range(CELL_COUNT))
-            state = root.rng.getstate()
-            self.assertEqual(sample_guarded(rules, root, 5, visits),
-                             (4, tuple(236 if i == 4 else 0 for i in range(CELL_COUNT))))
-            self.assertEqual(root.rng.getstate(), state)
-            timeout = Mock(spec=Rules)
-            timeout.sampling_proofs.return_value = bytes((FORCED_LOSS, PROOF_EXHAUSTED))
-            self.assertEqual(sample_guarded(timeout, root, 5, visits), (5, visits))
 
     def test_sparse_training_refreshes_native_priors_on_reusing_a_board(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
@@ -580,12 +566,12 @@ class LoopTests(unittest.TestCase):
             path = Path(temporary) / "run.toml"
             path.write_text(
                 "[exploration]\ntemperature = 0.9\nroot_temperature_final = 1.3\n"
-                "dirichlet_fraction = 0.5\nvcf_sampling_guard = true\n", encoding="utf-8",
+                "dirichlet_fraction = 0.5\n", encoding="utf-8",
             )
             self.assertEqual(
                 RunConfig.load(path).exploration,
                 Exploration(temperature=0.9, root_temperature_final=1.3,
-                            dirichlet_fraction=0.5, vcf_sampling_guard=True),
+                            dirichlet_fraction=0.5),
             )
             path.write_text("[exploration]\ndirichlet_fraction = 1.1\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "dirichlet_fraction"):
