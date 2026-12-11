@@ -13,7 +13,7 @@ VALUE_WINDOW_COUNT = len(WINDOWS)
 EVALUATION_WIDTH = CELL_COUNT + 3
 WIN, DRAW, LOSS = range(3)
 OUTCOMES = ("live", "black", "white", "draw")
-ABI_VERSION = 15
+ABI_VERSION = 16
 NO_LOSS_PROVEN, FORCED_LOSS, PROOF_EXHAUSTED = range(3)
 
 
@@ -50,6 +50,9 @@ class RulePosition(c.Structure):
         ("to_move", c.c_uint8),
         ("codes", c.c_int32 * VALUE_WINDOW_COUNT),
     ]
+
+
+RootReviewRow = c.c_uint8 * 4
 
 
 class NativeVctResult(c.Structure):
@@ -137,6 +140,12 @@ class Rules:
         lib.wuziqi_search_visits.restype = c.c_bool
         lib.wuziqi_search_play_weights.argtypes = (c.c_void_p, c.POINTER(PlayWeightRow), c.c_uint32)
         lib.wuziqi_search_play_weights.restype = c.c_bool
+        lib.wuziqi_set_alpha_beta_value.argtypes = (c.c_void_p, c.c_char_p, c.c_size_t)
+        lib.wuziqi_set_alpha_beta_value.restype = c.c_bool
+        lib.wuziqi_search_rerank.argtypes = (
+            c.c_void_p, c.POINTER(RootReviewRow), c.POINTER(c.c_uint8), c.c_uint32,
+        )
+        lib.wuziqi_search_rerank.restype = c.c_bool
         lib.wuziqi_sampling_proofs.argtypes = (
             c.c_char_p, c.c_uint32, c.c_char_p, c.c_void_p, c.c_uint32,
             c.c_uint8, c.c_uint32, c.c_bool,
@@ -293,6 +302,21 @@ class Rules:
         if not self._lib.wuziqi_search_visits(self._open_handle(), self._visits, roots):
             raise RuntimeError("Rust PUCT has no completed search for these roots")
         return [(row.greedy, tuple(row.counts)) for row in self._visits[:roots]]
+
+    def set_alpha_beta_value(self, snapshot: bytes) -> None:
+        if not self._lib.wuziqi_set_alpha_beta_value(self._open_handle(), snapshot, len(snapshot)):
+            raise RuntimeError("failed to load the Alpha-Beta Value snapshot")
+
+    def search_rerank(self, candidates: list[tuple[int, ...]]) -> list[int]:
+        roots = len(candidates)
+        if not 0 < roots <= self._slots or any(not 1 <= len(row) <= 4 for row in candidates):
+            raise ValueError("Alpha-Beta review requires one to four candidates per root")
+        reviews = (RootReviewRow * roots)(*(RootReviewRow(*row, *([255] * (4 - len(row))))
+                                            for row in candidates))
+        selected = (c.c_uint8 * roots)()
+        if not self._lib.wuziqi_search_rerank(self._open_handle(), reviews, selected, roots):
+            raise RuntimeError("Alpha-Beta root review failed")
+        return list(selected)
 
     def search_play_weights(self, roots: int) -> list[tuple[float, ...]]:
         if not 0 <= roots <= self._slots:

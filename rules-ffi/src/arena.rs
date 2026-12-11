@@ -2,11 +2,11 @@ use std::mem::MaybeUninit;
 use std::time::Duration;
 use std::{slice, thread};
 
-use wuziqi::board::{Board, CELL_COUNT, Outcome, Player};
+use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE, Square};
 use wuziqi::search::best_move_with_value;
 use wuziqi::value::ValueModel;
 
-use crate::RulePath;
+use crate::{RulePath, Rules};
 
 #[repr(C)]
 pub struct PairResult {
@@ -14,10 +14,125 @@ pub struct PairResult {
     candidate_white: i8,
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct SearchScore {
     score: i32,
     depth: u8,
+}
+
+const ROOT_REVIEW_WIDTH: usize = 4;
+
+/// Load the Value snapshot used by Alpha-Beta for this worker.
+///
+/// # Safety
+/// The handle must be exclusive. The weight buffer must be readable for its declared length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wuziqi_set_alpha_beta_value(
+    handle: *mut Rules,
+    weights: *const u8,
+    weights_len: usize,
+) -> bool {
+    if handle.is_null() || weights.is_null() || weights_len == 0 {
+        return false;
+    }
+    let Ok(model) = ValueModel::from_bytes(unsafe { slice::from_raw_parts(weights, weights_len) })
+    else {
+        return false;
+    };
+    unsafe { &mut *handle }.alpha_beta_value = Some(model);
+    true
+}
+
+fn score_root_candidates(
+    board: &Board,
+    model: &ValueModel,
+    candidates: [u8; ROOT_REVIEW_WIDTH],
+    depth: u8,
+    time_ms: u64,
+) -> [Option<SearchScore>; ROOT_REVIEW_WIDTH] {
+    candidates.map(|cell| {
+        let cell = cell as usize;
+        let square = Square::new(cell / SIZE, cell % SIZE)?;
+        let mut child = board.clone();
+        child.play(square).ok()?;
+        let result = best_move_with_value(&child, model, depth, Duration::from_millis(time_ms))?;
+        let score = -result.score?;
+        Some(SearchScore {
+            score: if score.abs() > 50 {
+                score.signum() * 100
+            } else {
+                score
+            },
+            depth: result.depth,
+        })
+    })
+}
+
+fn choose_reviewed_root(
+    candidates: [u8; ROOT_REVIEW_WIDTH],
+    short: [Option<SearchScore>; ROOT_REVIEW_WIDTH],
+    long: [Option<SearchScore>; ROOT_REVIEW_WIDTH],
+) -> u8 {
+    let (Some(base_short), Some(base_long)) = (short[0], long[0]) else {
+        return candidates[0];
+    };
+    (1..ROOT_REVIEW_WIDTH)
+        .filter_map(|index| {
+            let a = short[index]?;
+            let b = long[index]?;
+            (a.depth.min(base_short.depth) >= 3
+                && b.depth.min(base_long.depth) >= 4
+                && a.score - base_short.score >= 8
+                && b.score - base_long.score >= 12)
+                .then_some((b.score, a.score, std::cmp::Reverse(index)))
+        })
+        .max()
+        .map_or(candidates[0], |(_, _, std::cmp::Reverse(index))| {
+            candidates[index]
+        })
+}
+
+/// Reorder up to four visited candidates per root using two Alpha-Beta searches.
+/// The first candidate is the MCTS choice. Unused entries are 255.
+///
+/// # Safety
+/// The handle must be live and exclusive. Both buffers must hold count
+/// nonoverlapping records. No MCTS leaf may be awaiting an evaluation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wuziqi_search_rerank(
+    handle: *const Rules,
+    candidates: *const [u8; ROOT_REVIEW_WIDTH],
+    output: *mut u8,
+    count: u32,
+) -> bool {
+    if handle.is_null() || candidates.is_null() || output.is_null() || count == 0 {
+        return false;
+    }
+    let rules = unsafe { &*handle };
+    let count = count as usize;
+    let Some(model) = &rules.alpha_beta_value else {
+        return false;
+    };
+    if count != rules.trees.len() || !rules.pending.is_empty() {
+        return false;
+    }
+    let candidates = unsafe { slice::from_raw_parts(candidates, count) };
+    let output = unsafe { slice::from_raw_parts_mut(output, count) };
+    for ((tree, &moves), selected) in rules.trees.iter().zip(candidates).zip(output) {
+        *selected = moves[0];
+        if moves[1] == u8::MAX {
+            continue;
+        }
+        let mut board = Board::default();
+        if board.play_path(tree.root_moves()).is_none() {
+            return false;
+        }
+        let short = score_root_candidates(&board, model, moves, 5, 8);
+        let long = score_root_candidates(&board, model, moves, 8, 25);
+        *selected = choose_reviewed_root(moves, short, long);
+    }
+    true
 }
 
 /// Evaluate independent positions with a fixed-depth Alpha-Beta search.
@@ -171,4 +286,20 @@ pub unsafe extern "C" fn wuziqi_arena(
         }
     });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_review_requires_both_searches_to_support_the_replacement() {
+        let candidates = [1, 2, 3, 255];
+        let score = |score, depth| Some(SearchScore { score, depth });
+        let short = [score(0, 5), score(16, 5), score(9, 5), None];
+        let long = [score(0, 8), score(11, 8), score(13, 8), None];
+        assert_eq!(choose_reviewed_root(candidates, short, long), 3);
+        let shallow = [score(0, 8), score(11, 8), score(13, 3), None];
+        assert_eq!(choose_reviewed_root(candidates, short, shallow), 1);
+    }
 }

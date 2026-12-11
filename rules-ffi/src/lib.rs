@@ -8,11 +8,11 @@ use std::slice;
 use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE, Square};
 use wuziqi::search::threats::ThreatTable;
 use wuziqi::search::{SamplingProof, SamplingTactics, review_vct, root_tactical_move};
-use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes};
+use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes, ValueModel};
 
 use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 15;
+const ABI_VERSION: u32 = 16;
 const INVALID_PATH: u8 = 255;
 
 /// Try sampled moves in order, using a shared tactical budget. Input and output
@@ -216,6 +216,7 @@ pub struct Rules {
     boards: Vec<Slot>,
     trees: Vec<Tree>,
     pending: Vec<Pending>,
+    alpha_beta_value: Option<ValueModel>,
 }
 
 #[unsafe(no_mangle)]
@@ -234,6 +235,7 @@ pub extern "C" fn wuziqi_rules_create(slots: u32) -> *mut Rules {
         boards,
         trees: Vec::new(),
         pending: Vec::new(),
+        alpha_beta_value: None,
     }))
 }
 

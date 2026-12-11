@@ -158,6 +158,33 @@ class MctsTests(unittest.TestCase):
         rules.search_root_tactics.assert_not_called()
         rules.search_play_weights.assert_not_called()
 
+    def test_alpha_beta_review_promotes_sampling_and_policy_target_together(self) -> None:
+        counts = tuple({9: 14, 8: 6, 7: 5, 6: 4, 5: 3}.get(move, 0) for move in range(CELL_COUNT))
+        rules = Mock(spec=Rules)
+        rules.search_select.return_value = []
+        rules.search_visits.return_value = [(9, counts), (9, counts)]
+        weights = tuple(float(move == 9) for move in range(CELL_COUNT))
+        rules.search_play_weights.return_value = [weights, weights]
+        rules.search_root_tactics.return_value = [None, 4]
+        rules.search_rerank.return_value = [5, 9]
+        mcts = Mcts(rules, PolicyNetwork(), ValueNetwork(), Exploration(alpha_beta_root_review=True))
+        mcts.prepare_inference()
+        self.assertIsInstance(rules.set_alpha_beta_value.call_args.args[0], bytes)
+        evaluation = torch.ones((2, EVALUATION_WIDTH))
+        evaluation[:, 5] = 10
+        mcts._evaluate_live = Mock(return_value=evaluation)
+        position = Position(bytes(CELL_COUNT), 1, "live")
+        roots = [SearchRoot(slot, position, Random(42)) for slot in range(2)]
+
+        searched, forced = mcts.search(roots, 256)
+
+        rules.search_rerank.assert_called_once_with([(9, 8, 7, 5), (9,)])
+        self.assertEqual(searched[0], 5)
+        self.assertEqual((searched[1][5], searched[1][9]), (14, 3))
+        self.assertEqual(sum(searched[1]), sum(counts))
+        self.assertEqual(forced, (4, tuple(int(move == 4) for move in range(CELL_COUNT))))
+        self.assertEqual(rules.search_select.call_count, 256)
+
     def test_temperature_transforms_only_the_sampling_weights(self) -> None:
         counts = tuple(8 if move == 2 else 4 if move == 7 else 0 for move in range(CELL_COUNT))
         rng = Mock(spec=Random)

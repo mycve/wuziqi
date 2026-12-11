@@ -403,6 +403,10 @@ impl Tree {
         true
     }
 
+    pub(crate) fn root_moves(&self) -> &[u8] {
+        &self.path[..self.root_len]
+    }
+
     pub(crate) fn vct_stats(&self) -> [u32; 4] {
         let root = &self.nodes[0];
         let solved = match root.solution {
