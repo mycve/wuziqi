@@ -13,7 +13,7 @@ VALUE_WINDOW_COUNT = len(WINDOWS)
 EVALUATION_WIDTH = CELL_COUNT + 3
 WIN, DRAW, LOSS = range(3)
 OUTCOMES = ("live", "black", "white", "draw")
-ABI_VERSION = 13
+ABI_VERSION = 12
 NO_LOSS_PROVEN, FORCED_LOSS, PROOF_EXHAUSTED = range(3)
 POLICY_WEIGHTS = (1 << 16) + ((SIZE + 1) // 2) ** 2
 POLICY_EMBEDDING = 8
@@ -94,6 +94,8 @@ class Position:
 class VisitRow(c.Structure):
     _fields_ = [("counts", c.c_uint32 * CELL_COUNT), ("greedy", c.c_uint32)]
 
+PlayWeightRow = c.c_double * CELL_COUNT
+
 
 class SearchParameters(c.Structure):
     _fields_ = [
@@ -140,6 +142,9 @@ class Rules:
         lib.wuziqi_search_submit.restype = c.c_bool
         lib.wuziqi_search_visits.argtypes = (c.c_void_p, c.POINTER(VisitRow), c.c_uint32)
         lib.wuziqi_search_visits.restype = c.c_bool
+        if play_weights := getattr(lib, "wuziqi_search_play_weights", None):
+            play_weights.argtypes = (c.c_void_p, c.POINTER(PlayWeightRow), c.c_uint32)
+            play_weights.restype = c.c_bool
         lib.wuziqi_sparse_policy.argtypes = (c.c_void_p, c.c_void_p, c.c_uint32)
         lib.wuziqi_sparse_policy.restype = c.c_bool
         lib.wuziqi_value_threats.argtypes = (c.c_void_p,)
@@ -162,6 +167,7 @@ class Rules:
         self._requests = (RulePath * slots)()
         self._results = (RulePosition * slots)()
         self._visits = (VisitRow * slots)()
+        self._play_weights = (PlayWeightRow * slots)()
         self._tactical_actions = (c.c_uint8 * slots)()
         self._request_rows = tuple(self._requests)
         self._result_rows = tuple(self._results)
@@ -322,3 +328,13 @@ class Rules:
         if not self._lib.wuziqi_search_visits(self._open_handle(), self._visits, roots):
             raise RuntimeError("Rust PUCT has no completed search for these roots")
         return [(row.greedy, tuple(row.counts)) for row in self._visits[:roots]]
+
+    def search_play_weights(self, roots: int) -> list[tuple[float, ...]]:
+        if not 0 <= roots <= self._slots:
+            raise ValueError("invalid number of PUCT roots")
+        query = getattr(self._lib, "wuziqi_search_play_weights", None)
+        if query is None:
+            raise RuntimeError("rebuild wuziqi-rules for KataGomo-style root selection")
+        if not query(self._open_handle(), self._play_weights, roots):
+            raise RuntimeError("Rust PUCT has no completed search for these roots")
+        return [tuple(row) for row in self._play_weights[:roots]]

@@ -35,3 +35,4 @@ fpu_reduction = 0.20
 root_fpu_reduction = 0.0
 dirichlet_fraction = 0.25
 dirichlet_total_concentration = 10.83
+vcf_sampling_guard = true

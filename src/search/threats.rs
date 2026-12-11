@@ -215,14 +215,24 @@ impl ThreatTable {
         self.fours[player as usize].bits
     }
 
-    /// Restrict MCTS candidates to immediate wins or a unique mandatory block.
+    /// Search immediate wins or moves that can avoid a certified loss.
+    /// Leave all legal moves available in a forced loss.
     pub fn tactical_candidates(&self, player: Player) -> Option<impl Iterator<Item = Square>> {
         let wins = self.wins(player);
         if wins != U256::ZERO {
             return Some(squares(wins));
         }
-        let their_wins = self.wins(player.opponent());
-        (their_wins.count_ones() == 1).then(|| squares(their_wins))
+        let opponent = player.opponent();
+        let their_wins = self.wins(opponent);
+        match their_wins.count_ones() {
+            0 => self
+                .fork_defenses(opponent)
+                .map(|blocks| blocks | self.fours(player))
+                .filter(|&candidates| candidates != U256::ZERO)
+                .map(squares),
+            1 => Some(squares(their_wins)),
+            _ => None,
+        }
     }
 
     pub(crate) fn feature_bits(&self, player: Player) -> [U256; THREAT_KINDS] {
@@ -449,7 +459,6 @@ mod tests {
         let mut table = ThreatTable::new(&board);
         let expected = Square::new(6, 4).unwrap().bit() | Square::new(6, 8).unwrap().bit();
         assert_eq!(table.fork_defenses(Player::Black), Some(expected));
-        assert!(table.tactical_candidates(Player::White).is_none());
         for block in board.legal_moves() {
             table.change(block, Player::White, true);
             assert_eq!(

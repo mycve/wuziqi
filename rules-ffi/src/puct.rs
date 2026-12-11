@@ -4,6 +4,7 @@ use wuziqi::board::{CELL_COUNT, Outcome, Player};
 
 pub(crate) const WIDTH: usize = CELL_COUNT + 3;
 pub type Evaluation = [f64; WIDTH];
+pub type PlayWeights = [f64; CELL_COUNT];
 type Rank = (i32, i32, f64, f64);
 
 #[repr(C)]
@@ -257,6 +258,7 @@ pub(crate) struct Tree {
     path: Vec<u8>,
     nodes: Vec<Node>,
     trail: Vec<(usize, usize)>,
+    root_outcome_squares: PlayWeights,
 }
 
 impl Tree {
@@ -277,6 +279,7 @@ impl Tree {
             path,
             nodes: vec![Node::live(cells, evaluation, candidates)],
             trail: Vec::new(),
+            root_outcome_squares: [0.0; CELL_COUNT],
         }
     }
 
@@ -341,7 +344,62 @@ impl Tree {
             }
             let edge = &mut parent.edges[selected];
             edge.record(estimate);
+            if node == 0 {
+                let outcome = estimate.win - estimate.loss;
+                self.root_outcome_squares[edge.action as usize] += outcome * outcome;
+            }
         }
+    }
+
+    pub(crate) fn play_weights(&self) -> Option<PlayWeights> {
+        let edges = &self.nodes[0].edges;
+        let peak = f64::from(edges.iter().map(|edge| edge.visits).max()?);
+        let mut weights = [0.0; CELL_COUNT];
+        let mut confidence = [(0.0, 0.0); CELL_COUNT];
+        let mut best: Option<usize> = None;
+        for edge in edges {
+            let action = edge.action as usize;
+            let count = f64::from(edge.visits);
+            if count == 0.0 {
+                continue;
+            }
+            weights[action] = count;
+            let mean_squared = edge.outcome * edge.outcome;
+            let second_moment =
+                (self.root_outcome_squares[action] / count).max(mean_squared + 1e-8);
+            // One unweighted sample per visit in this tree. The small variance
+            // prior avoids treating an underexplored move as certain.
+            let prior = 1.0 / (count * count);
+            let variance = (count * second_moment + prior) / (count + prior) - mean_squared;
+            let radius = 5.0 * (variance.max(0.0) / count).sqrt();
+            confidence[action] = (edge.outcome - radius, radius);
+            if count >= 0.15 * peak
+                && best.is_none_or(|old| confidence[action].0 > confidence[old].0)
+            {
+                best = Some(action);
+            }
+        }
+        if let Some(best) = best {
+            for edge in edges {
+                let action = edge.action as usize;
+                if action == best {
+                    continue;
+                }
+                let (lcb, radius) = confidence[action];
+                let gap = confidence[best].0 - lcb;
+                if gap > 0.0 {
+                    let factor = (radius + gap) / (radius + 0.2 * gap);
+                    weights[best] = weights[best].max(factor * factor * weights[action]);
+                }
+            }
+        }
+        let threshold = (weights.iter().copied().fold(0.0, f64::max) / 64.0).min(1.0);
+        for weight in &mut weights {
+            if *weight < threshold {
+                *weight = 0.0;
+            }
+        }
+        Some(weights)
     }
 
     pub(crate) fn visits(&self) -> Option<VisitRow> {
@@ -410,6 +468,37 @@ mod tests {
             let next = node.choose_edge(parameters, root);
             assert_eq!(node.edges[next].action, expected_action);
         }
+    }
+
+    #[test]
+    fn confidence_changes_play_weights_without_changing_visits() {
+        let mut tree = Tree::new(
+            0,
+            &[],
+            &[0; CELL_COUNT],
+            &[0.0; WIDTH],
+            None,
+            SearchParameters::default(),
+        );
+        for (index, count, win) in [(0, 40, true), (1, 200, false)] {
+            tree.nodes[0].edges.push(Edge::new(index, 0.5));
+            tree.trail = vec![(0, index as usize)];
+            let leaf = Estimate {
+                win: if win { 0.0 } else { 1.0 },
+                loss: if win { 1.0 } else { 0.0 },
+                ..Estimate::default()
+            };
+            for _ in 0..count {
+                tree.backup(leaf);
+            }
+        }
+        let weights = tree.play_weights().unwrap();
+        assert!(weights[0] > weights[1]);
+        assert_eq!(weights[1], 200.0);
+        assert_eq!(weights[2], 0.0);
+        let visits = tree.visits().unwrap();
+        assert_eq!(visits.greedy, 1);
+        assert_eq!(visits.counts[..2], [40, 200]);
     }
 
     #[test]

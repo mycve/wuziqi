@@ -13,9 +13,9 @@ use wuziqi::search::{
 };
 use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes};
 
-use puct::{Evaluation, SearchParameters, Tree, VisitRow};
+use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 13;
+const ABI_VERSION: u32 = 12;
 const INVALID_PATH: u8 = 255;
 
 /// Try sampled moves in order, using a shared tactical budget. Input and output
@@ -591,6 +591,33 @@ pub unsafe extern "C" fn wuziqi_search_visits(
     true
 }
 
+/// Return confidence-adjusted root weights without changing the visit counts.
+///
+/// # Safety
+/// The handle must be live and exclusive. Output must hold `count` weight rows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wuziqi_search_play_weights(
+    handle: *mut Rules,
+    output: *mut MaybeUninit<PlayWeights>,
+    count: u32,
+) -> bool {
+    if handle.is_null() || output.is_null() {
+        return false;
+    }
+    let rules = unsafe { &*handle };
+    if count == 0 || count as usize != rules.trees.len() || !rules.pending.is_empty() {
+        return false;
+    }
+    let output = unsafe { slice::from_raw_parts_mut(output, count as usize) };
+    for (tree, row) in rules.trees.iter().zip(output) {
+        let Some(weights) = tree.play_weights() else {
+            return false;
+        };
+        row.write(weights);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn mcts_explores_a_prior_outside_double_fork_defenses() {
+    fn sixth_move_search_ignores_a_prior_that_misses_both_defenses() {
         let handle = wuziqi_rules_create(1);
         let root = path(0, &[83, 0, 84, 12, 85]);
         let mut evaluation = [0.0; puct::WIDTH];
@@ -662,7 +689,8 @@ mod tests {
             assert_eq!(wuziqi_search_select(handle, &mut leaf, 1), 1);
             let cells = leaf.assume_init().cells;
             wuziqi_rules_destroy(handle);
-            assert_eq!(cells[1], 2);
+            assert!(cells[82] == 2 || cells[86] == 2);
+            assert_eq!(cells[1], 0);
         }
     }
 

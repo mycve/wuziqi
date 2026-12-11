@@ -7,7 +7,7 @@ from time import perf_counter
 import torch
 
 from .policy import ConvolutionPolicy, SplitPolicyNetwork, policy_planes
-from .rules import CELL_COUNT, SIZE, Position, Rules, SearchParameters
+from .rules import CELL_COUNT, FORCED_LOSS, NO_LOSS_PROVEN, SIZE, Position, Rules, SearchParameters
 from .run_config import Exploration
 from .value import MotifValueNetwork, PointValueNetwork, ThreatValueNetwork, ValueNetwork, batch_value_features
 
@@ -64,6 +64,21 @@ class SearchRoot:
     position: Position
     rng: Random
     moves: list[int] = field(default_factory=list)
+
+
+def sample_guarded(
+    rules: Rules, root: SearchRoot, move: int, visits: tuple[int, ...],
+) -> tuple[int, tuple[int, ...]]:
+    alternatives = [cell for cell, count in enumerate(visits) if count and cell != move]
+    if not alternatives:
+        return move, visits
+    candidates = [move, *sorted(alternatives, key=lambda cell: -visits[cell])]
+    proofs = rules.sampling_proofs(root.moves, candidates, nodes=255)
+    if proofs[0] == FORCED_LOSS and NO_LOSS_PROVEN in proofs:
+        rejected = {cell for cell, proof in zip(candidates, proofs, strict=True) if proof == FORCED_LOSS}
+        corrected = tuple(0 if cell in rejected else count for cell, count in enumerate(visits))
+        return candidates[proofs.index(NO_LOSS_PROVEN)], corrected
+    return move, visits
 
 
 class Mcts:
@@ -174,15 +189,20 @@ class Mcts:
         if explore is None:
             return visits
         decisions = []
-        for game, (greedy, counts), forced in zip(games, visits, tactics, strict=True):
+        selection = self.rules.search_play_weights(len(games))
+        for game, (greedy, counts), weights, forced in zip(
+            games, visits, selection, tactics, strict=True,
+        ):
             temperature = katagomo_temperature(
                 len(game.moves), explore.temperature, explore.temperature_final, explore.temperature_halflife_19x19,
             )
-            move = choose_move(greedy, counts, game.rng, temperature)
+            move = choose_move(greedy, weights, game.rng, temperature)
             if forced is not None:
                 move = forced
                 target = [0] * CELL_COUNT
                 target[forced] = 1
                 counts = tuple(target)
+            elif explore.vcf_sampling_guard:
+                move, counts = sample_guarded(self.rules, game, move, counts)
             decisions.append((move, counts))
         return decisions
