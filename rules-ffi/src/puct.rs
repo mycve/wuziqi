@@ -1,13 +1,17 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE};
+use wuziqi::board::{Board, CELL_COUNT, Outcome, Player, SIZE, Square};
 use wuziqi::search::{review_vct, threats::ThreatTable};
 
 const VCT_PROBES_PER_ROOT: u32 = 12;
 const VCT_ROOT_NODES: u32 = 1536;
 const VCT_LEAF_NODES: u32 = 384;
 const VCT_PHASE_TIME: Duration = Duration::from_millis(2);
+const ROOT_VERIFY_AT: u32 = 224;
+const ROOT_VERIFY_NODES: u32 = 12_000;
+const ROOT_VERIFY_TIME: Duration = Duration::from_millis(8);
+const ROOT_VERIFY_MAX: usize = 3;
 
 pub(crate) const WIDTH: usize = CELL_COUNT + 3;
 pub type Evaluation = [f64; WIDTH];
@@ -409,8 +413,54 @@ impl Tree {
         [self.vct_probes, self.vct_proofs, solved, root.visits]
     }
 
+    /// Recheck the leading root moves after the tree has settled. The ordinary
+    /// leaf probe is intentionally small and may have skipped this child.
+    fn verify_leading_root_actions(&mut self, phase_time: Duration) {
+        let root = &mut self.nodes[0];
+        if self.parameters.verified_vct == 0
+            || root.visits != ROOT_VERIFY_AT
+            || root.solution.is_some()
+            || root.edges.len() < 2
+        {
+            return;
+        }
+        let mut candidates: Vec<_> = root
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| !edge.refuted())
+            .map(|(i, edge)| (i, edge.action, edge.visits))
+            .collect();
+        candidates.sort_unstable_by_key(|&(_, action, visits)| (std::cmp::Reverse(visits), action));
+        let mut board = Board::default();
+        board
+            .play_path(&self.path[..self.root_len])
+            .expect("legal root path");
+        for (index, action, _) in candidates.into_iter().take(ROOT_VERIFY_MAX) {
+            let mut child = board.clone();
+            let square = Square::new(action as usize / SIZE, action as usize % SIZE)
+                .expect("root edge is on the board");
+            child.play(square).expect("legal root move");
+            if child.outcome().is_some() {
+                break;
+            }
+            let proof = review_vct(&child, ROOT_VERIFY_NODES, phase_time);
+            let (Some(win), Some(plies)) = (proof.candidate, proof.verified_plies) else {
+                break;
+            };
+            root.record_proof(
+                index,
+                Solution::Win {
+                    action: (win.first.row() * SIZE + win.first.col()) as u8,
+                    plies,
+                },
+            );
+        }
+    }
+
     /// Return the full path for an unseen leaf, or finish a cached terminal simulation.
     pub(crate) fn select(&mut self) -> Option<&[u8]> {
+        self.verify_leading_root_actions(ROOT_VERIFY_TIME);
         self.path.truncate(self.root_len);
         self.trail.clear();
         let mut index = 0;
@@ -584,6 +634,45 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_recheck_excludes_a_certified_losing_move_after_224_simulations() {
+        let moves = [
+            113, 139, 99, 85, 112, 111, 125, 86, 124, 100, 84, 126, 58, 114, 138, 151, 72, 127,
+            115, 101, 88, 110, 70, 98, 74,
+        ];
+        let mut board = Board::default();
+        board.play_path(&moves).unwrap();
+        let (losing, alternative) = (109, 71);
+        let parameters = SearchParameters {
+            verified_vct: 1,
+            ..SearchParameters::default()
+        };
+        let mut tree = Tree::new(
+            0,
+            &moves,
+            &board.cells(),
+            &[0.0; WIDTH],
+            Some(&[losing, alternative]),
+            parameters,
+        );
+        let root = &mut tree.nodes[0];
+        root.unvisited.clear();
+        root.edges.push(Edge::new(losing, 0.8));
+        root.edges[0].visits = 200;
+        root.edges.push(Edge::new(alternative, 0.2));
+        root.edges[1].visits = 24;
+        root.visits = 223;
+        tree.verify_leading_root_actions(Duration::from_secs(1));
+        assert_eq!(tree.visits().unwrap().greedy, u32::from(losing));
+
+        tree.nodes[0].visits = 224;
+        tree.verify_leading_root_actions(Duration::from_secs(1));
+        assert_eq!(tree.select().unwrap().last(), Some(&alternative));
+        let report = tree.visits().unwrap();
+        assert_eq!(report.counts[losing as usize], 0);
+        assert_eq!(report.greedy, u32::from(alternative));
+    }
 
     #[test]
     fn vct_refuted_edges_are_skipped_and_partial_move_sets_cannot_prove_loss() {
