@@ -22,8 +22,12 @@ const VCF_NODE_LIMIT: u8 = 24;
 const VCF_MAX_FOURS: u8 = 3;
 const ROOT_PREVIEW_REPLIES: usize = 4;
 const ROOT_PREVIEW_LIMIT: Duration = Duration::from_millis(3);
-const SEARCH_TABLE_LIMIT: usize = 32_768;
-const VALUE_TABLE_LIMIT: usize = 65_536;
+/// Each cache table gets a 64 MiB budget. Transposition entries cost a
+/// 64-byte exact key plus a 16-byte value plus hashbrown overhead (~82 B);
+/// value-cache entries cost the key plus an 8-byte value (~73 B).
+const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+const SEARCH_TABLE_LIMIT: usize = CACHE_BUDGET / 82;
+const VALUE_TABLE_LIMIT: usize = CACHE_BUDGET / 73;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SearchResult {
