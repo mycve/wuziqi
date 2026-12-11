@@ -737,52 +737,31 @@ impl Search<'_> {
         Ok(true)
     }
 
-    /// The leaf tactical search changes only the shared threat table. Every
-    /// speculative move is reverted before propagating a result or timeout.
     fn vcf_attack(
         &mut self,
         attacker: Player,
         fours_left: u8,
         remaining: &mut u8,
     ) -> Result<Option<i32>, TimedOut> {
-        if self.threats.wins(attacker) != U256::ZERO {
-            return Ok(Some(1));
+        let initial = *remaining;
+        let mut budget = 0..initial;
+        let win = self
+            .threats
+            .continuous_four_win(attacker, fours_left, &mut || {
+                !self
+                    .cancelled
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    && self.started.elapsed() < self.time_limit
+                    && budget.next().is_some()
+            });
+        *remaining = budget.len() as u8;
+        let nodes = u64::from(initial - *remaining);
+        self.nodes += nodes;
+        self.vcf_nodes += nodes;
+        if self.should_stop() {
+            return Err(TimedOut);
         }
-        let defending_wins = self.threats.wins(attacker.opponent());
-        if fours_left == 0 || defending_wins.count_ones() >= 2 {
-            return Ok(None);
-        }
-        let mut candidates = self.threats.fours(attacker);
-        if defending_wins != U256::ZERO {
-            candidates &= defending_wins;
-        }
-        let mut shortest = None;
-        for square in squares(candidates) {
-            if !self.vcf_step(remaining)? {
-                break;
-            }
-            let wins = self.threats.wins_created_by(square, attacker);
-            if wins.count_ones() >= 2 {
-                return Ok(Some(3));
-            }
-            if fours_left == 1 || !self.vcf_step(remaining)? {
-                continue;
-            }
-            let block = squares(wins)
-                .next()
-                .expect("a four creates one winning point");
-            let defender = attacker.opponent();
-            self.threats.change(square, attacker, true);
-            self.threats.change(block, defender, true);
-            let result = self.vcf_attack(attacker, fours_left - 1, remaining);
-            self.threats.change(block, defender, false);
-            self.threats.change(square, attacker, false);
-            if let Some(tail) = result? {
-                let distance = tail + 2;
-                shortest = Some(shortest.map_or(distance, |best: i32| best.min(distance)));
-            }
-        }
-        Ok(shortest)
+        Ok(win.map(|(_, plies)| i32::from(plies)))
     }
 
     fn leaf(&mut self, state: &ValuePosition<'_>, ply: i32) -> Result<i32, TimedOut> {

@@ -8,6 +8,8 @@ const VCT_PROBES_PER_ROOT: u32 = 12;
 const VCT_ROOT_NODES: u32 = 1536;
 const VCT_LEAF_NODES: u32 = 384;
 const VCT_PHASE_TIME: Duration = Duration::from_millis(2);
+const LEAF_VCF_STEPS: u8 = 24;
+const LEAF_VCF_FOURS: u8 = 3;
 const ROOT_VERIFY_AT: u32 = 224;
 const ROOT_VERIFY_NODES: u32 = 12_000;
 const ROOT_VERIFY_TIME: Duration = Duration::from_millis(8);
@@ -373,22 +375,41 @@ impl Tree {
         }
     }
 
-    pub(crate) fn prove_vct(&mut self, board: &Board, threats: &ThreatTable, root: bool) -> bool {
-        if self.parameters.verified_vct == 0
-            || self.vct_probes >= VCT_PROBES_PER_ROOT
-            || !threats.has_forcing_attack(board.to_move())
-        {
+    pub(crate) fn prove_vct(
+        &mut self,
+        board: &Board,
+        threats: &mut ThreatTable,
+        root: bool,
+    ) -> bool {
+        let player = board.to_move();
+        if self.parameters.verified_vct == 0 || !threats.has_forcing_attack(player) {
             return false;
         }
-        self.vct_probes += 1;
-        let nodes = if root { VCT_ROOT_NODES } else { VCT_LEAF_NODES };
-        let report = review_vct(board, nodes, VCT_PHASE_TIME);
-        let (Some(win), Some(plies)) = (report.candidate, report.verified_plies) else {
-            return false;
+        // A forced block has only one reply. Check these narrow lines even
+        // after the shared budget for full defensive verification is spent.
+        let vcf = if root {
+            None
+        } else {
+            let mut steps = 0..LEAF_VCF_STEPS;
+            threats.continuous_four_win(player, LEAF_VCF_FOURS, &mut || steps.next().is_some())
         };
-        let action = (win.first.row() * SIZE + win.first.col()) as u8;
+        let (first, plies) = if let Some(win) = vcf {
+            win
+        } else {
+            if self.vct_probes >= VCT_PROBES_PER_ROOT {
+                return false;
+            }
+            self.vct_probes += 1;
+            let nodes = if root { VCT_ROOT_NODES } else { VCT_LEAF_NODES };
+            let report = review_vct(board, nodes, VCT_PHASE_TIME);
+            let (Some(win), Some(plies)) = (report.candidate, report.verified_plies) else {
+                return false;
+            };
+            self.vct_proofs += 1;
+            (win.first, plies)
+        };
+        let action = (first.row() * SIZE + first.col()) as u8;
         let solution = Solution::Win { action, plies };
-        self.vct_proofs += 1;
         if root {
             self.nodes[0].solution = Some(solution);
         } else {
@@ -634,6 +655,40 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_four_refutes_a_move_after_the_vct_quota_is_spent() {
+        // The losing branch from self-play game round-250-657.
+        let moves = [
+            70, 56, 83, 57, 58, 82, 71, 69, 95, 107, 59, 47, 45, 84, 73, 31, 109, 32,
+        ];
+        let mut board = Board::default();
+        board.play_path(&moves).unwrap();
+        let mut evaluation = [0.0; WIDTH];
+        evaluation[123] = 1.0;
+        let mut tree = Tree::new(
+            0,
+            &moves,
+            &board.cells(),
+            &evaluation,
+            None,
+            SearchParameters {
+                verified_vct: 1,
+                ..SearchParameters::default()
+            },
+        );
+        tree.vct_probes = VCT_PROBES_PER_ROOT;
+        let path = tree.select().unwrap();
+        assert_eq!(path.last(), Some(&123));
+        board.play_path(path).unwrap();
+        let mut threats = ThreatTable::new(&board);
+        assert!(tree.prove_vct(&board, &mut threats, false));
+        assert_eq!(tree.vct_probes, VCT_PROBES_PER_ROOT);
+        let losing = &tree.nodes[0].edges[0];
+        assert!(losing.refuted());
+        assert_eq!(losing.outcome, -1.0);
+        assert_eq!(tree.visits().unwrap().counts[123], 0);
+    }
 
     #[test]
     fn root_recheck_excludes_a_certified_losing_move_after_224_simulations() {

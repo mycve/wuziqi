@@ -192,6 +192,53 @@ impl ThreatTable {
         self.wins(player) != U256::ZERO || self.fours(player) != U256::ZERO
     }
 
+    /// Prove a continuous-four win using only forced blocks. An exhausted
+    /// budget is inconclusive. Restore the incremental table on every path.
+    pub fn continuous_four_win(
+        &mut self,
+        attacker: Player,
+        fours_left: u8,
+        step: &mut impl FnMut() -> bool,
+    ) -> Option<(Square, u8)> {
+        if let Some(win) = squares(self.wins(attacker)).next() {
+            return Some((win, 1));
+        }
+        let defender = attacker.opponent();
+        let defending_wins = self.wins(defender);
+        if fours_left == 0 || defending_wins.count_ones() >= 2 {
+            return None;
+        }
+        let mut candidates = self.fours(attacker);
+        if defending_wins != U256::ZERO {
+            candidates &= defending_wins;
+        }
+        let mut shortest = None;
+        for gain in squares(candidates) {
+            if !step() {
+                break;
+            }
+            let wins = self.wins_created_by(gain, attacker);
+            if wins.count_ones() >= 2 {
+                return Some((gain, 3));
+            }
+            if fours_left == 1 || !step() {
+                continue;
+            }
+            let block = squares(wins).next().expect("a four has a winning point");
+            self.change(gain, attacker, true);
+            self.change(block, defender, true);
+            let tail = self.continuous_four_win(attacker, fours_left - 1, step);
+            self.change(block, defender, false);
+            self.change(gain, attacker, false);
+            if let Some((_, plies)) = tail
+                && shortest.is_none_or(|(_, best)| plies + 2 < best)
+            {
+                shortest = Some((gain, plies + 2));
+            }
+        }
+        shortest
+    }
+
     /// Search immediate wins or moves that can avoid a certified loss.
     /// Leave all legal moves available in a forced loss.
     pub fn tactical_candidates(&self, player: Player) -> Option<impl Iterator<Item = Square>> {

@@ -252,8 +252,7 @@ function render() {
   get("reply-time").textContent = reply ? `${number.format(Math.round(reply.elapsed_ms))} ms` : "—";
   get("reply-budget").textContent = shownAnalysis ? "不限" :
     reply?.time_ms != null ? `${number.format(reply.time_ms)} ms` : "—";
-  get("reply-nps").textContent = reply?.elapsed_ms > 0 ?
-    number.format(Math.round(reply.nodes * 1000 / reply.elapsed_ms)) : "—";
+  get("reply-nps").textContent = reply?.nps != null ? number.format(reply.nps) : "—";
   get("reply-threads").textContent = reply?.threads ?? "—";
   get("reply-score").textContent = reply?.score != null ? percent.format((1 + reply.score) / 2) : "—";
   drawScores();

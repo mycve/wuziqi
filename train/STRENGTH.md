@@ -1,5 +1,7 @@
 # 固定棋力评测
 
+历史实验、运行踩坑及待验证解释见 [五子棋训练、搜索与评测经验](EXPERIENCE.md)。
+
 先编译规则库，再指定基准权重和待晋级权重。权重路径应指向有 `policy.pt` 和 `value.pt` 的已完成轮次目录。
 
 ```text
@@ -7,7 +9,7 @@ cargo build --release -p wuziqi-rules
 python -m train.strength --config selfplay.server.toml --old <基准轮次目录> --new <候选轮次目录> --output target/strength-report.json
 ```
 
-同一份配置、两份固定权重、同一批开局，各下黑白两局。开局由配置的种子确定，剔除对称重复，默认 64 对。模拟次数和 VCT 开关取自配置，两方共用，根噪声和随机落子均关闭。报告保存每局棋谱和权重哈希。
+同一份配置、两份固定权重、同一批开局，各下黑白两局。开局由配置的种子确定，剔除对称重复，默认 64 对。模拟次数取自配置，两方共用当前搜索的 VCT 战术验证，关闭根噪声与随机落子。报告保存每局棋谱和权重哈希。
 
 评估 Web 使用的 Value 时，在命令后加 `--alpha-beta-ms 1000 --alpha-beta-workers 8`。同一批开局再跑一组 Alpha–Beta 换色对局，双方各直接加载 `value.pt`。每步单线程独立搜索，`--alpha-beta-workers` 控制并行开局对数。报告的 `alpha_beta` 保存每对开局结果和得分区间。启用后，MCTS 与 Alpha–Beta 的得分区间下界都须超过晋级门槛。
 

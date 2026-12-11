@@ -1,5 +1,5 @@
 # 双路 AMD EPYC 9554 负责自博弈，参数更新使用一张 GPU。
-output = "target/alphazero-motif-cnn32-scratch"
+output = "target/alphazero-motif-cnn32-scratch-1"
 policy = "cnn32"
 training_device = "cuda"
 cuda_memory_limit_mb = 1024
@@ -18,14 +18,14 @@ validation_games = 0
 
 [exploration]
 # 落子温度和根先验温度共用按 19×19 换算的半衰期。
-temperature = 0.75
+temperature = 1.0
 temperature_final = 0.15
-temperature_halflife_19x19 = 6.0
+temperature_halflife_19x19 = 8.0
 root_temperature = 1.8
 root_temperature_final = 1.2
 nn_policy_temperature = 1.1
-cpuct = 1.0
-cpuct_log = 0.45
+cpuct = 1.2
+cpuct_log = 0.65
 cpuct_base = 500.0
 cpuct_visit_offset = 0.01
 fpu_reduction = 0.20

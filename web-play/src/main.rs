@@ -137,6 +137,7 @@ struct Reply {
     cell: u8,
     depth: u8,
     nodes: u64,
+    nps: Option<u64>,
     time_ms: Option<u64>,
     elapsed_ms: f64,
     threads: u8,
@@ -162,12 +163,14 @@ impl Reply {
         time_ms: Option<u64>,
         threads: u8,
     ) -> Self {
+        let elapsed = started.elapsed().as_secs_f64();
         Self {
             cell: square_index(result.best_move),
             depth: result.depth,
             nodes: result.nodes,
+            nps: (elapsed > 0.0).then(|| (result.nodes as f64 / elapsed).round() as u64),
             time_ms,
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            elapsed_ms: elapsed * 1000.0,
             threads,
             score: result
                 .outcome_score()

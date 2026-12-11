@@ -30,6 +30,9 @@ from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .value import ValueNetwork
 
 RoundMetrics = dict[str, str | int | float | None | dict[str, float | None]]
+LEARNING_RATE = 0.0005
+MIN_LEARNING_RATE = 0.00005
+LEARNING_RATE_DECAY = 0.5 ** (1 / 100)
 
 
 class TrainingPlateau:
@@ -268,8 +271,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         policy.to("cuda")
         value.to("cuda")
         print(f"CUDA 参数更新 | {torch.cuda.get_device_name()}", flush=True)
-    policy_optimizer = torch.optim.AdamW(policy.parameters(), lr=0.001)
-    value_optimizer = torch.optim.AdamW(value.parameters(), lr=0.001)
+    policy_optimizer = torch.optim.AdamW(policy.parameters(), lr=LEARNING_RATE)
+    value_optimizer = torch.optim.AdamW(value.parameters(), lr=LEARNING_RATE)
     replay = Replay(config.replay_capacity)
     remaining = config.replay_capacity
     replay_paths = []
@@ -292,6 +295,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             value_optimizer.load_state_dict(states["value"])
         else:
             print(f"{checkpoint}: optimizer state unavailable; initializing optimizers", flush=True)
+
+    previous_learning_rate = completed[-1][2].get("learning_rate") if completed else None
 
     with Rules(config.rules_lib, coordinator_slots) as rules, ExitStack() as stack:
         for start in range(0, len(opening_pool), coordinator_slots):
@@ -403,6 +408,12 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             updates_started = perf_counter()
             new_positions = int(game_stats["positions"])
 
+            learning_rate = LEARNING_RATE if previous_learning_rate is None else max(
+                MIN_LEARNING_RATE, float(previous_learning_rate) * LEARNING_RATE_DECAY,
+            )
+            for optimizer in (policy_optimizer, value_optimizer):
+                for group in optimizer.param_groups:
+                    group["lr"] = learning_rate
             policy.train()
             value.train()
             losses = []
@@ -432,6 +443,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                     torch.cuda.max_memory_reserved() / 1024**2 if config.training_device == "cuda" else None
                 ),
                 "optimizer_seconds": optimizer_seconds,
+                "learning_rate": learning_rate,
                 "replay_positions": len(replay),
                 "replay_capacity": config.replay_capacity,
                 "games_per_worker_min": per_worker,
@@ -490,6 +502,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 inference_value.load_state_dict(value.state_dict())
             reserve = max(3.0, (perf_counter() - updates_started) * 1.3)
             previous_round = index
+            previous_learning_rate = learning_rate
             print_round_summary(output, metrics)
     if config.max_rounds is not None and previous_round == config.max_rounds:
         print_round_limit(previous_round)
@@ -523,6 +536,7 @@ def print_round_summary(output: Path, metrics: RoundMetrics) -> None:
         f"{metrics['simulations_per_second']:,.0f} 次模拟/秒，"
         f"CPU {metrics['selfplay_cpu_cores']:.1f} 核当量\n"
         f"  训练 loss | Policy {metrics['policy_loss']:.4f} · Value {metrics['value_loss']:.4f}"
+        f" | 学习率 {metrics['learning_rate']:.6g}"
         f" | {metrics['training_device']} 更新 {metrics['optimizer_seconds']:.1f} 秒\n"
         f"{''.join(status)}"
         f"  已保存 {output}",

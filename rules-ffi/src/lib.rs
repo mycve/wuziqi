@@ -282,7 +282,7 @@ pub unsafe extern "C" fn wuziqi_search_start(
             candidates.as_deref(),
             parameters,
         );
-        tree.prove_vct(&slot.board, slot.threats.as_deref().unwrap(), true);
+        tree.prove_vct(&slot.board, slot.threats.as_deref_mut().unwrap(), true);
         rules.trees.push(tree);
     }
     true
@@ -372,7 +372,7 @@ pub unsafe extern "C" fn wuziqi_search_select(
         }
         if let Some(outcome) = slot.board.outcome() {
             tree.finish_terminal(outcome, slot.board.to_move());
-        } else if !tree.prove_vct(&slot.board, slot.threats.as_deref().unwrap(), false) {
+        } else if !tree.prove_vct(&slot.board, slot.threats.as_deref_mut().unwrap(), false) {
             let position = slot.position();
             let pending = Pending {
                 tree: index,
