@@ -112,7 +112,7 @@ class Mcts:
 
     @property
     def alpha_beta_review(self) -> bool:
-        return self.exploration is not None and self.exploration.alpha_beta_root_review and not self.deterministic
+        return self.exploration is not None and not self.deterministic
 
     def prepare_inference(self) -> None:
         if self.alpha_beta_review:

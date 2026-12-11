@@ -17,7 +17,6 @@ class Exploration:
     dirichlet_total_concentration: float = 10.83
     vcf_sampling_guard: bool = False
     mcts_verified_vct: bool = False
-    alpha_beta_root_review: bool = False
     nn_policy_temperature: float = 1.0
     cpuct: float = 1.5
     cpuct_log: float = 0.0
@@ -27,7 +26,7 @@ class Exploration:
     root_fpu_reduction: float | None = None
 
     def __post_init__(self) -> None:
-        for key in ("vcf_sampling_guard", "mcts_verified_vct", "alpha_beta_root_review"):
+        for key in ("vcf_sampling_guard", "mcts_verified_vct"):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"exploration.{key} must be a boolean")
         if type(self.dirichlet_fraction) not in (int, float) or not 0 <= self.dirichlet_fraction <= 1:

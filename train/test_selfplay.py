@@ -142,6 +142,7 @@ class MctsTests(unittest.TestCase):
         weights = tuple(float(move == 9) for move in range(CELL_COUNT))
         rules.search_play_weights.return_value = [weights, weights]
         rules.search_root_tactics.return_value = [4, None]
+        rules.search_rerank.return_value = [9, 9]
         position = Position(bytes(CELL_COUNT), 1, "live")
         roots = [SearchRoot(slot, position, Random(42)) for slot in range(2)]
         mcts = Mcts(rules, PolicyNetwork(), ValueNetwork())
@@ -167,7 +168,7 @@ class MctsTests(unittest.TestCase):
         rules.search_play_weights.return_value = [weights, weights]
         rules.search_root_tactics.return_value = [None, 4]
         rules.search_rerank.return_value = [5, 9]
-        mcts = Mcts(rules, PolicyNetwork(), ValueNetwork(), Exploration(alpha_beta_root_review=True))
+        mcts = Mcts(rules, PolicyNetwork(), ValueNetwork())
         mcts.prepare_inference()
         self.assertIsInstance(rules.set_alpha_beta_value.call_args.args[0], bytes)
         evaluation = torch.ones((2, EVALUATION_WIDTH))
