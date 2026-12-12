@@ -22,6 +22,7 @@ from .value import value_from_weights
 _worker_stop: Event | None = None
 _completed_games = None
 _published_weights = None
+_worker_rules_sha256: str | None = None
 STREAM_GAMES_PER_WORKER = 8
 
 
@@ -163,11 +164,15 @@ class PublishedWeights:
             return index, self._map(self.policy, torch.clone), self._map(self.value, torch.clone)
 
 
-def configure_worker(threads: int, stop: Event | None = None, completed=None, published=None) -> None:
-    global _worker_stop, _completed_games, _published_weights
+def configure_worker(
+    threads: int, stop: Event | None = None, completed=None, published=None,
+    rules_sha256: str | None = None,
+) -> None:
+    global _worker_stop, _completed_games, _published_weights, _worker_rules_sha256
     _worker_stop = stop
     _completed_games = completed
     _published_weights = published
+    _worker_rules_sha256 = rules_sha256
     torch.set_num_threads(threads)
     torch.set_num_interop_threads(1)
 
@@ -190,7 +195,7 @@ def play_shard(
 ) -> tuple[list[Game], float]:
     started = process_time()
     policy_weights, value_weights = torch.load(BytesIO(checkpoint), map_location="cpu", weights_only=True)
-    with Rules(rules_lib, len(seeds)) as rules:
+    with Rules(rules_lib, len(seeds), expected_sha256=_worker_rules_sha256) as rules:
         games = collect_games(
             inference_engine(rules, exploration, policy_weights, value_weights),
             seeds, simulations, deadline, openings, _worker_stop,
@@ -206,7 +211,7 @@ def stream_games(
     rng = Random(f"{seed}:stream:{initial_round}:{recovered_games}:{worker}")
     source = -1
     started = process_time()
-    with Rules(rules_lib, STREAM_GAMES_PER_WORKER) as rules:
+    with Rules(rules_lib, STREAM_GAMES_PER_WORKER, expected_sha256=_worker_rules_sha256) as rules:
         active: list[ActiveGame] = []
         vacant = list(range(STREAM_GAMES_PER_WORKER))
         while not _worker_stop.is_set():

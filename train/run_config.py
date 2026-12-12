@@ -1,9 +1,27 @@
 from dataclasses import dataclass, fields
+import json
 from math import ceil, isfinite
 from pathlib import Path
+import subprocess
 import tomllib
 
 from .rules import rules_library
+
+
+def build_rules_library(repo: Path) -> Path:
+    result = subprocess.run(
+        ["cargo", "build", "--release", "-p", "wuziqi-rules", "--lib",
+         "--message-format=json-render-diagnostics"],
+        cwd=repo, check=True, stdout=subprocess.PIPE, encoding="utf-8",
+    )
+    name = rules_library(Path()).name
+    for line in result.stdout.splitlines():
+        item = json.loads(line)
+        if item["reason"] == "compiler-artifact" and "cdylib" in item["target"]["kind"]:
+            for filename in item["filenames"]:
+                if Path(filename).name == name:
+                    return Path(filename)
+    raise ValueError(f"Cargo did not produce the native rules library {name}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +98,12 @@ class RunConfig:
     opening_fraction: float = 0.0
     exploration: Exploration = Exploration()
     early_stop: EarlyStopConfig = EarlyStopConfig()
+    _uses_repository_rules: bool = False
+
+    def training_rules_library(self) -> Path:
+        if self._uses_repository_rules:
+            return build_rules_library(Path(__file__).resolve().parent.parent)
+        return self.rules_lib
 
     def steps_for_positions(self, positions: int) -> int:
         if self.training_sample_ratio is None:
@@ -90,7 +114,7 @@ class RunConfig:
     def load(cls, path: Path) -> "RunConfig":
         with path.open("rb") as source:
             data = tomllib.load(source)
-        unknown = data.keys() - {item.name for item in fields(cls)}
+        unknown = data.keys() - {item.name for item in fields(cls) if not item.name.startswith("_")}
         if unknown:
             raise ValueError(f"unknown configuration keys: {', '.join(sorted(unknown))}")
         for key, schema in (("exploration", Exploration), ("early_stop", EarlyStopConfig)):
@@ -102,6 +126,7 @@ class RunConfig:
                 raise ValueError(f"unknown {key} keys: {', '.join(sorted(unknown))}")
             data[key] = schema(**table)
         repo = Path(__file__).resolve().parent.parent
+        data["_uses_repository_rules"] = "rules_lib" not in data
         default_rules = rules_library(repo / "target" / "release")
         for key, default in (("output", "target/alphazero-13x13-policy9"), ("rules_lib", str(default_rules))):
             value = data.get(key, default)

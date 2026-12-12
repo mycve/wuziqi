@@ -1,11 +1,14 @@
+from hashlib import sha256
+import json
 from pathlib import Path
 from multiprocessing import get_context
 from queue import Queue
 from random import Random
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -17,7 +20,7 @@ from .rules import (
     CELL_COUNT, EVALUATION_WIDTH, SIZE, SYMMETRIES, WIN, Position, Rules, rules_library,
 )
 from .run_config import EarlyStopConfig, Exploration, RunConfig
-from .selfplay import TrainingPlateau, select_openings
+from .selfplay import TrainingPlateau, main as train_main, select_openings
 from .selfplay_games import Game, PublishedWeights, collect_games
 from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .value import (
@@ -251,6 +254,14 @@ class MctsTests(unittest.TestCase):
 
 
 class RulesTests(unittest.TestCase):
+    def test_training_refuses_a_library_replaced_before_worker_load(self) -> None:
+        with TemporaryDirectory() as temporary:
+            library = rules_library(Path(temporary))
+            library.write_bytes(b"replacement")
+            with patch("train.rules.c.CDLL") as loader, self.assertRaisesRegex(RuntimeError, "SHA256"):
+                Rules(library, 1, expected_sha256=sha256(b"original").hexdigest())
+            loader.assert_not_called()
+
     def test_seeded_opening_only_records_moves_played_by_search(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
         if not library.is_file():
@@ -420,6 +431,43 @@ class LoopTests(unittest.TestCase):
             path.write_text("simulations = 0", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "simulations"):
                 RunConfig.load(path)
+
+    def test_training_builds_only_implicit_rules_and_uses_the_cargo_artifact(self) -> None:
+        with TemporaryDirectory() as temporary, patch("train.run_config.subprocess.run") as cargo:
+            root = Path(temporary)
+            toml = root / "run.toml"
+            toml.write_text("", encoding="utf-8")
+            default = RunConfig.load(toml).rules_lib
+            cargo.assert_not_called()
+            artifact = rules_library(root / "separate-cargo-target" / "release")
+            cargo.return_value.stdout = json.dumps({
+                "reason": "compiler-artifact", "target": {"kind": ["cdylib"]},
+                "filenames": [str(artifact)],
+            })
+            self.assertEqual(RunConfig.load(toml).training_rules_library(), artifact)
+            cargo.assert_called_once()
+            command = cargo.call_args.args[0]
+            self.assertEqual(command[:5], ["cargo", "build", "--release", "-p", "wuziqi-rules"])
+            self.assertEqual(cargo.call_args.kwargs["cwd"], Path(__file__).resolve().parents[1])
+
+            cargo.side_effect = CalledProcessError(101, command)
+            with self.assertRaises(CalledProcessError):
+                RunConfig.load(toml).training_rules_library()
+            cargo.reset_mock()
+            toml.write_text(f"rules_lib = {json.dumps(str(default))}\n", encoding="utf-8")
+            self.assertEqual(RunConfig.load(toml).training_rules_library(), default)
+            cargo.assert_not_called()
+
+    def test_contended_training_does_not_build_rules(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            toml = root / "run.toml"
+            toml.write_text('output = "."\n', encoding="utf-8")
+            with (output_lock(root), patch("sys.argv", ["selfplay", "--config", str(toml)]),
+                  patch("train.run_config.subprocess.run") as cargo,
+                  self.assertRaisesRegex(RuntimeError, "cannot lock training output")):
+                train_main()
+            cargo.assert_not_called()
 
     def test_exploration_table_parses_overrides_and_validates_limits(self) -> None:
         with TemporaryDirectory() as temporary:

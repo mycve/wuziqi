@@ -5,12 +5,14 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict
+from hashlib import file_digest
 import json
 from math import isfinite
 from multiprocessing import get_context
 from pathlib import Path
 from random import Random
 from statistics import mean
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 from time import perf_counter, process_time
 
@@ -207,8 +209,6 @@ def main() -> None:
         config = RunConfig.load(parser.parse_args().config)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if not config.rules_lib.is_file():
-        parser.error("Rust rules library missing; run cargo build --release -p wuziqi-rules or set rules_lib")
     config.output.mkdir(parents=True, exist_ok=True)
     try:
         with output_lock(config.output):
@@ -246,6 +246,15 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         if config.max_rounds is not None and latest_round >= config.max_rounds:
             print_round_limit(latest_round)
             return
+
+    try:
+        rules_lib = config.training_rules_library()
+    except (OSError, ValueError, CalledProcessError) as error:
+        parser.error(str(error))
+    if not rules_lib.is_file():
+        parser.error(f"Rust rules library missing: {rules_lib}")
+    with rules_lib.open("rb") as source:
+        rules_sha256 = file_digest(source, "sha256").hexdigest()
 
     max_games = max(config.games, config.validation_games)
     workers = config.selfplay_workers if continuous else min(config.selfplay_workers, max_games)
@@ -298,7 +307,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
 
     previous_learning_rate = completed[-1][2].get("learning_rate") if completed else None
 
-    with Rules(config.rules_lib, coordinator_slots) as rules, ExitStack() as stack:
+    with Rules(rules_lib, coordinator_slots, expected_sha256=rules_sha256) as rules, ExitStack() as stack:
+        print(f"本次训练进程规则库 {rules_lib} | SHA256 {rules_sha256}", flush=True)
         for start in range(0, len(opening_pool), coordinator_slots):
             requests = [(i, list(path)) for i, path in enumerate(opening_pool[start:start + coordinator_slots])]
             if any(position.outcome != "live" for position in rules.positions(requests)):
@@ -320,7 +330,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             )
         executor = stack.enter_context(ProcessPoolExecutor(
             max_workers=workers, mp_context=context,
-            initializer=configure_worker, initargs=(worker_threads, stop, inbox, published),
+            initializer=configure_worker, initargs=(worker_threads, stop, inbox, published, rules_sha256),
         )) if use_pool else None
 
         def gather_games(
@@ -330,7 +340,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             if executor is None:
                 return collect_games(mcts, seeds, config.simulations, deadline, openings), 0.0
             return collect_parallel_games(
-                executor, mcts, config.rules_lib, seeds, config.simulations, workers, deadline, openings,
+                executor, mcts, rules_lib, seeds, config.simulations, workers, deadline, openings,
             )
 
         policy.eval()
@@ -340,7 +350,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             warmup_seeds = [warmup_rng.getrandbits(64) for _ in range(workers)]
             started = perf_counter()
             collect_parallel_games(
-                executor, mcts, config.rules_lib, warmup_seeds,
+                executor, mcts, rules_lib, warmup_seeds,
                 min(config.simulations, 8), workers,
                 openings=select_openings(opening_pool, config.opening_fraction, len(warmup_seeds),
                                          Random(f"{config.seed}:warmup:openings")),
@@ -368,7 +378,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             recovered_games = pipeline.games_received()
             for worker in range(workers):
                 actors.append(executor.submit(
-                    stream_games, config.rules_lib, config.exploration, previous_round, recovered_games, worker,
+                    stream_games, rules_lib, config.exploration, previous_round, recovered_games, worker,
                     config.seed, config.simulations, opening_pool, config.opening_fraction,
                 ))
             print(
@@ -437,6 +447,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 progress.observe(index, training_loss)
             metrics = {
                 **game_stats,
+                "training_process_rules_sha256": rules_sha256,
                 "policy_kind": config.policy,
                 "training_device": config.training_device,
                 "cuda_peak_reserved_mb": (

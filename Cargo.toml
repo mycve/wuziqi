@@ -12,3 +12,8 @@ ethnum = "1.5.3"
 nom = "7.1"
 repugnant-pickle = "0.0.1"
 zip = { version = "7.2", default-features = false }
+
+[profile.fast]
+inherits = "release"
+codegen-units = 16
+incremental = true

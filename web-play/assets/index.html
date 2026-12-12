@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="在浏览器里与 Rust 五子棋引擎对弈">
   <title>五子棋</title>
-  <link rel="stylesheet" href="/style.css?v=7">
-  <script src="/game.js?v=8" defer></script>
+  <link rel="stylesheet" href="/style.css?v=9">
+  <script src="/game.js?v=10" defer></script>
 </head>
 <body>
   <main class="page">
@@ -103,10 +103,13 @@
               <h2 id="score-title">黑方得分曲线</h2>
               <strong id="score-rate">—</strong>
             </div>
+            <div id="score-help" class="score-legend" title="均为黑方得分率，和棋计半分">
+              <span class="static-key">静态+战术</span><span class="search-key">Alpha–Beta 搜索</span>
+            </div>
             <canvas id="score-chart" role="img" aria-label="黑方逐手得分率" aria-describedby="score-help" hidden></canvas>
             <div class="score-footer" id="score-footer" hidden>
               <span id="score-value"></span>
-              <span id="score-help" title="每手落子后的 Value 与战术评估">和棋计半分</span>
+              <span id="score-search"></span>
             </div>
           </section>
         </div>

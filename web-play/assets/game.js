@@ -37,15 +37,36 @@ let request = null;
 let error = "";
 let focusCell = center;
 let scorePly = null;
+const searchScores = [];
+
+function commonPly(left, right) {
+  let ply = 0;
+  while (ply < left.length && left[ply] === right[ply]) ply += 1;
+  return ply;
+}
+
+function rememberSearch(ply, reply) {
+  if (Number.isFinite(reply?.score) && reply.depth > 0 && reply.depth >= (searchScores[ply]?.depth ?? 0)) {
+    searchScores[ply] = { score: reply.score, depth: reply.depth };
+  }
+}
+
+function chartLastPly() {
+  if (!game.scores?.length || request?.newGame) return -1;
+  return request ? commonPly(game.moves, request.moves) : game.moves.length;
+}
 
 function drawScores() {
   const scores = game.scores;
-  const hasMoves = (scores?.length ?? 0) > 1;
-  scoreChart.hidden = !hasMoves;
-  get("score-footer").hidden = !hasMoves;
-  if (!hasMoves) {
+  const lastPly = chartLastPly();
+  const visible = lastPly > 0 || (lastPly === 0 && Boolean(searchScores[0]));
+  scoreChart.hidden = !visible;
+  get("score-footer").hidden = !visible;
+  if (!visible) {
     get("score-rate").textContent = "—";
+    get("score-rate").dataset.source = "";
     get("score-value").textContent = "";
+    get("score-search").textContent = "";
     return;
   }
   const { width, height } = scoreChart.getBoundingClientRect();
@@ -58,9 +79,8 @@ function drawScores() {
   const left = chartLeft;
   const right = width - chartRight;
   const bottom = height - 24;
-  const lastPly = scores.length - 1;
-  const markedPly = scorePly ?? lastPly;
-  const horizontal = (ply) => left + (right - left) * (ply - 1) / Math.max(1, lastPly - 1);
+  const markedPly = Math.min(scorePly ?? lastPly, lastPly);
+  const horizontal = (ply) => left + (right - left) * ply / Math.max(1, lastPly);
   const vertical = (score) => 10 + (bottom - 10) * (1 - score) / 2;
   ctx.font = "11px system-ui";
   ctx.fillStyle = "#50615a";
@@ -74,14 +94,14 @@ function drawScores() {
     ctx.stroke();
     ctx.fillText(percent.format((score + 1) / 2), 2, y);
   }
-  ctx.fillText("1 手", left, height - 9);
-  if (lastPly > 1) {
+  ctx.fillText("开局", left, height - 9);
+  if (lastPly > 0) {
     ctx.textAlign = "right";
     ctx.fillText(`${lastPly} 手`, right, height - 9);
   }
   ctx.beginPath();
-  ctx.moveTo(horizontal(1), vertical(scores[1]));
-  for (let ply = 2; ply < scores.length; ply += 1) {
+  ctx.moveTo(horizontal(0), vertical(scores[0]));
+  for (let ply = 1; ply <= lastPly; ply += 1) {
     ctx.lineTo(horizontal(ply), vertical(scores[ply]));
   }
   ctx.strokeStyle = "#226753";
@@ -100,20 +120,34 @@ function drawScores() {
   ctx.arc(horizontal(markedPly), vertical(scores[markedPly]), 3.5, 0, 2 * Math.PI);
   ctx.fillStyle = "#226753";
   ctx.fill();
+  ctx.fillStyle = "#a34d16";
+  searchScores.forEach((entry, ply) => {
+    if (ply > lastPly) return;
+    const half = ply === markedPly ? 4 : 3;
+    ctx.fillRect(horizontal(ply) - half, vertical(entry.score) - half, half * 2, half * 2);
+  });
   const score = scores[markedPly];
   const rate = percent.format((1 + score) / 2);
-  const label = `第 ${markedPly} 手 · ${signed.format(score)} 分`;
-  get("score-rate").textContent = rate;
+  const searched = searchScores[markedPly];
+  const headline = searched ? `搜索 ${percent.format((1 + searched.score) / 2)}` : `静态 ${rate}`;
+  const position = markedPly ? `第 ${markedPly} 手后` : "开局（0 手）";
+  const normalized = `${signed.format(score)} 分`;
+  const label = `${position} · ${searched ? `静态+战术 ${rate}（${normalized}）` : normalized}`;
+  const searchLabel = searched ? `完成深度 ${searched.depth}` : "";
+  get("score-rate").textContent = headline;
+  get("score-rate").dataset.source = searched ? "search" : "static";
   get("score-value").textContent = label;
-  scoreChart.setAttribute("aria-label", `黑方得分率 ${rate}，${label}`);
+  get("score-search").textContent = searchLabel;
+  scoreChart.setAttribute("aria-label", ["黑方得分率", headline, label, searchLabel].filter(Boolean).join("，"));
 }
 
 new ResizeObserver(drawScores).observe(scoreChart);
 scoreChart.addEventListener("pointermove", (event) => {
-  if ((game.scores?.length ?? 0) < 2) return;
+  const lastPly = chartLastPly();
+  if (lastPly < 0) return;
   const bounds = scoreChart.getBoundingClientRect();
   const relative = (event.clientX - bounds.left - chartLeft) / (bounds.width - chartLeft - chartRight);
-  const ply = 1 + Math.round(Math.max(0, Math.min(1, relative)) * (game.scores.length - 2));
+  const ply = Math.round(Math.max(0, Math.min(1, relative)) * lastPly);
   if (ply === scorePly) return;
   scorePly = ply;
   drawScores();
@@ -279,13 +313,14 @@ async function startAnalysis() {
   if (!analysis || analysisPaused || request || game.status !== "live" || analysisController) return;
   if (!searchThreads.reportValidity()) return;
   const controller = new AbortController();
+  const moves = game.moves;
   analysisController = controller;
   error = "";
   render();
   try {
     const response = await fetch("/api/analysis", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ moves: game.moves, threads: searchThreads.valueAsNumber }),
+      body: JSON.stringify({ moves, threads: searchThreads.valueAsNumber }),
       signal: controller.signal,
     });
     if (!response.ok || !response.body) {
@@ -302,7 +337,10 @@ async function startAnalysis() {
       const lines = pending.split("\n");
       pending = lines.pop();
       for (const line of lines) {
-        if (line.startsWith("data:")) analysisReply = JSON.parse(line.slice(5));
+        if (line.startsWith("data:")) {
+          analysisReply = JSON.parse(line.slice(5));
+          rememberSearch(moves.length, analysisReply);
+        }
       }
       render();
     }
@@ -318,7 +356,7 @@ async function startAnalysis() {
   }
 }
 
-async function play(next) {
+async function play(next, newGame = false) {
   next.analysis ??= analysis;
   if (!searchThreads.reportValidity()) return false;
   if (!next.analysis) {
@@ -339,7 +377,7 @@ async function play(next) {
   playController?.abort();
   const controller = new AbortController();
   playController = controller;
-  request = next;
+  request = { ...next, newGame };
   error = "";
   render();
   try {
@@ -350,6 +388,8 @@ async function play(next) {
     const result = await response.json().catch(() => null);
     if (playController !== controller) return false;
     if (!response.ok || !result) throw new Error(result?.message ?? "引擎暂时未响应，请重试。");
+    searchScores.length = newGame ? 0 : Math.min(searchScores.length, commonPly(game.moves, next.moves) + 1);
+    rememberSearch(next.moves.length, result.reply);
     game = result;
     analysisReply = null;
     scorePly = null;
@@ -379,7 +419,7 @@ function returnToBoard(cell) {
 
 restart.addEventListener("click", async () => {
   const side = analysis ? human : document.querySelector('input[name="human"]:checked').value;
-  if (await play({ moves: [], human: side })) returnToBoard(center);
+  if (await play({ moves: [], human: side }, true)) returnToBoard(center);
 });
 undo.addEventListener("click", async () => {
   const previous = analysis ? game.moves.length - 1 : lastHumanMove();
@@ -403,7 +443,7 @@ analysisMode.addEventListener("click", () => {
         : { moves: game.moves, human });
     }
   } else if (request) {
-    void play({ moves: request.moves, human: request.human, analysis: true });
+    void play({ moves: request.moves, human: request.human, analysis: true }, request.newGame);
   } else {
     analysis = true;
     analysisPaused = false;

@@ -1,5 +1,7 @@
 import ctypes as c
 from dataclasses import dataclass
+from hashlib import file_digest
+import os
 from pathlib import Path
 import sys
 from threading import get_ident
@@ -36,6 +38,21 @@ def rules_library(directory: Path) -> Path:
     if sys.platform == "darwin":
         return directory / "libwuziqi_rules.dylib"
     return directory / "libwuziqi_rules.so"
+
+
+def _load_rules_library(path: Path, expected_sha256: str | None) -> c.CDLL:
+    path = path.resolve()
+    if expected_sha256 is None:
+        return c.CDLL(str(path))
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        if file_digest(source, "sha256").hexdigest() != expected_sha256:
+            raise RuntimeError(f"rules library SHA256 changed since training startup: {path}")
+        lib = c.CDLL(str(path))
+        after = path.stat()
+        if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+            raise RuntimeError(f"rules library changed while loading: {path}")
+    return lib
 
 
 class RulePath(c.Structure):
@@ -102,10 +119,10 @@ class SearchParameters(c.Structure):
 class Rules:
     """Own a batch of Rust boards and its reusable C buffers on one thread."""
 
-    def __init__(self, library: Path, slots: int) -> None:
+    def __init__(self, library: Path, slots: int, *, expected_sha256: str | None = None) -> None:
         if not 0 < slots <= 0xFFFF_FFFF:
             raise ValueError("invalid rule slot count")
-        lib = c.CDLL(str(library.resolve()))
+        lib = _load_rules_library(library, expected_sha256)
         lib.wuziqi_rules_version.argtypes = ()
         lib.wuziqi_rules_version.restype = c.c_uint32
         layout = c.sizeof(RulePath), c.sizeof(RulePosition), c.sizeof(VisitRow)
