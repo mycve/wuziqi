@@ -9,10 +9,10 @@ from tempfile import TemporaryDirectory
 import torch
 
 from .mcts import Mcts, SearchRoot
-from .policy import policy_from_weights
+from .policy import load_networks
 from .rules import Rules, SYMMETRIES
 from .run_config import Exploration, RunConfig
-from .value import SIZE, load_value
+from .value import SIZE
 
 SIMULATIONS = 128
 _MIDDLE = range(SIZE // 2 - 2, SIZE // 2 + 3)
@@ -164,16 +164,15 @@ def summarize(matches: list[Match]) -> dict:
 
 
 def load_engine(rules: Rules, checkpoint: Path, *, exploration: Exploration | None = None) -> Mcts:
-    weights = torch.load(checkpoint / "policy.pt", map_location="cpu", weights_only=True)
-    value = load_value(checkpoint / "value.pt").eval()
-    return Mcts(rules, policy_from_weights(weights).eval(), value, exploration, deterministic=True)
+    policy, value = load_networks(checkpoint)
+    return Mcts(rules, policy.eval(), value.eval(), exploration, deterministic=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a paired, color-swapped MCTS evaluation")
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--new", type=Path, required=True, help="new checkpoint directory")
-    parser.add_argument("--old", type=Path, required=True, help="old checkpoint directory")
+    parser.add_argument("--new", type=Path, required=True, help="new checkpoint directory or joint .pt file")
+    parser.add_argument("--old", type=Path, required=True, help="old checkpoint directory or joint .pt file")
     parser.add_argument("--pairs", type=int, default=16, help="number of distinct openings")
     parser.add_argument("--parallel-games", type=int, default=16, help="number of concurrent evaluation games")
     parser.add_argument("--output", type=Path, required=True, help="evaluation report JSON")
@@ -189,16 +188,14 @@ def main() -> None:
         parser.error(f"report already exists: {args.output}")
     if not config.rules_lib.is_file():
         parser.error("Rust rules library missing; run cargo build --release -p wuziqi-rules or set rules_lib")
-    for checkpoint in (args.old, args.new):
-        for filename in ("policy.pt", "value.pt"):
-            if not (checkpoint / filename).is_file():
-                parser.error(f"checkpoint is missing {filename}: {checkpoint}")
-
     torch.set_num_threads(config.torch_threads)
     parallel = min(args.parallel_games, len(fixtures))
     with Rules(config.rules_lib, parallel) as old_rules, Rules(config.rules_lib, parallel) as new_rules:
-        old = load_engine(old_rules, args.old, exploration=config.exploration)
-        new = load_engine(new_rules, args.new, exploration=config.exploration)
+        try:
+            old = load_engine(old_rules, args.old, exploration=config.exploration)
+            new = load_engine(new_rules, args.new, exploration=config.exploration)
+        except OSError as error:
+            parser.error(str(error))
         matches = play_matches(old, new, fixtures, parallel, simulations=config.simulations)
 
     search_parameters = {

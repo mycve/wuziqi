@@ -273,6 +273,7 @@ struct Search<'a> {
     profiled_vcf: HashSet<[U256; 2]>,
     tactical_cache: HashMap<[U256; 2], Option<i32>>,
     root_preview: Option<[i32; CELL_COUNT]>,
+    root_policy: Option<[f32; CELL_COUNT]>,
     root_worker: usize,
 }
 
@@ -506,8 +507,22 @@ fn search_value(
     let mut state = model.position(board.clone());
     let empty = state.board().empty();
     let player = board.to_move();
+    if !search.should_stop()
+        && search.threats.wins(player) == U256::ZERO
+        && search.threats.wins(player.opponent()) == U256::ZERO
+        && search.threats.fork_defenses(player.opponent()).is_none()
+    {
+        search.root_policy = state.evaluate_with_policy().map(|(_, policy)| policy);
+    }
     let fallback = squares(search.threats.wins(player))
         .next()
+        .or_else(|| {
+            search.root_policy.as_ref().map(|policy| {
+                search
+                    .threats
+                    .moves_from_policy(None, &search.threats.priorities(), policy)[0]
+            })
+        })
         .or_else(|| search.threats.moves(player, None).first().copied())?;
     if let Some(cache) = cache.as_deref_mut() {
         search.cache = std::mem::take(cache);
@@ -702,6 +717,7 @@ impl Search<'_> {
             profiled_vcf: HashSet::new(),
             tactical_cache: HashMap::new(),
             root_preview: None,
+            root_policy: None,
             root_worker: 0,
         }
     }
@@ -765,6 +781,15 @@ impl Search<'_> {
     }
 
     fn leaf(&mut self, state: &ValuePosition<'_>, ply: i32) -> Result<i32, TimedOut> {
+        self.score_leaf(state, ply, false)
+    }
+
+    fn score_leaf(
+        &mut self,
+        state: &ValuePosition<'_>,
+        ply: i32,
+        scout: bool,
+    ) -> Result<i32, TimedOut> {
         let player = state.board().to_move();
         if self.threats.wins(player) != U256::ZERO {
             return Ok(MATE - ply - 1);
@@ -819,6 +844,11 @@ impl Search<'_> {
             self.previous_search_hits += u64::from(stored != generation);
             return Ok(score);
         }
+        // 零窗口试探只用冻结四线读出。重搜走完整 Value14，不缓存近似分。
+        if scout && state.has_policy() {
+            let wdl = state.scout_value();
+            return Ok((VALUE_SCALE * (wdl.win - wdl.loss)).round_ties_even() as i32);
+        }
         let wdl = state.evaluate();
         let score = (VALUE_SCALE * (wdl.win - wdl.loss)).round_ties_even() as i32;
         if generation != 0 && self.cache.values.len() < VALUE_TABLE_LIMIT {
@@ -854,6 +884,7 @@ impl Search<'_> {
         state: &mut ValuePosition<'_>,
         ply: i32,
         beta: i32,
+        scout: bool,
     ) -> Result<i32, TimedOut> {
         let player = state.board().to_move();
         let opponent = player.opponent();
@@ -861,10 +892,10 @@ impl Search<'_> {
             || self.threats.wins(opponent) != U256::ZERO
             || self.threats.fours(player) != U256::ZERO
         {
-            return self.leaf(state, ply);
+            return self.score_leaf(state, ply, scout);
         }
         let Some(defenses) = self.threats.fork_defenses(opponent) else {
-            return self.leaf(state, ply);
+            return self.score_leaf(state, ply, scout);
         };
 
         // A quiet stand-pat evaluation can miss an opponent fork that must
@@ -889,7 +920,7 @@ impl Search<'_> {
             let child_score = if state.board().outcome() == Some(Outcome::Draw) {
                 Ok(0)
             } else {
-                self.leaf(state, ply + 1)
+                self.score_leaf(state, ply + 1, scout)
             };
             state
                 .undo_with_threats(&mut self.threats)
@@ -932,7 +963,7 @@ impl Search<'_> {
         if depth == 0 {
             // A position has the same ply in every iteration, so the table has no deeper result here.
             return self
-                .defensive_leaf(state, ply, beta)
+                .defensive_leaf(state, ply, beta, beta - alpha == 1)
                 .map(|score| (score, None));
         }
         let key = board.key();
@@ -948,7 +979,9 @@ impl Search<'_> {
                 Bound::Lower => entry.score >= beta,
                 Bound::Upper => entry.score <= alpha,
             };
-            if usable && (ply != 0 || entry.generation == generation) {
+            let full =
+                !state.has_policy() || beta - alpha == 1 || matches!(entry.bound, Bound::Exact);
+            if full && usable && (ply != 0 || entry.generation == generation) {
                 self.transposition_hits += 1;
                 return Ok((entry.score, Some(entry.best_move)));
             }
@@ -982,6 +1015,13 @@ impl Search<'_> {
         });
         let previous_move = previous.map(|entry| entry.best_move);
         let mut moves = match &current_priorities {
+            Some(priorities) if ply == 0 && self.root_policy.is_some() => {
+                self.threats.moves_from_policy(
+                    previous_move,
+                    priorities,
+                    self.root_policy.as_ref().unwrap(),
+                )
+            }
             Some(priorities) => self
                 .threats
                 .moves_from_priorities(previous_move, priorities),
@@ -1091,7 +1131,7 @@ impl Search<'_> {
                 None
             };
             let child = reduced.unwrap_or_else(|| {
-                if index == 0 || beta - alpha == 1 || depth == 1 {
+                if index == 0 || beta - alpha == 1 || (depth == 1 && !state.has_policy()) {
                     self.negamax(state, depth - 1, ply + 1, -beta, -alpha, parent)
                 } else {
                     // A unit window tests whether this move can improve alpha.
@@ -1255,7 +1295,7 @@ mod tests {
         let mut state = model.position(board.clone());
         let original_forks = search.threats.fork_defenses(Player::Black);
         assert!(matches!(
-            search.defensive_leaf(&mut state, 0, INFINITY),
+            search.defensive_leaf(&mut state, 0, INFINITY, false),
             Ok(0)
         ));
         assert_eq!(search.nodes - search.vcf_nodes, 2);

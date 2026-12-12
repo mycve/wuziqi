@@ -18,6 +18,7 @@ from .evaluate import load_engine, opening_pairs, paired_openings, paired_score_
 from .mcts import Mcts, SearchRoot
 from .rules import CELL_COUNT, Position, Rules
 from .run_config import RunConfig
+from .value import value_path
 
 
 # Integer half-points in the current player's perspective.
@@ -233,8 +234,11 @@ def promotion(
 
 
 def checkpoint_info(path: Path) -> dict:
+    value = value_path(path)
+    policy = value.with_name("policy.pt")
+    files = (value, policy) if value.name == "value.pt" and policy.is_file() else (value,)
     return {"path": str(path.resolve()), "sha256": {
-        name: sha256((path / name).read_bytes()).hexdigest() for name in ("policy.pt", "value.pt")
+        file.name: sha256(file.read_bytes()).hexdigest() for file in files
     }}
 
 
@@ -253,8 +257,8 @@ def alpha_beta_arena(
         c.POINTER(AlphaBetaPair), c.c_uint32, c.c_uint32, c.c_uint32,
     )
     play.restype = c.c_bool
-    reference = (old / "value.pt").read_bytes()
-    candidate = (new / "value.pt").read_bytes()
+    reference = value_path(old).read_bytes()
+    candidate = value_path(new).read_bytes()
     starts = (opening_type * len(openings))(*(opening_type(*opening) for opening in openings))
     results = (AlphaBetaPair * len(openings))()
     if not play(candidate, len(candidate), reference, len(reference), starts, results,

@@ -140,8 +140,8 @@ class RunConfig:
             data["opening_pool"] = (path.resolve().parent / value).resolve()
 
         config = cls(**data)
-        if config.policy != "cnn32":
-            raise ValueError("training requires policy = 'cnn32'")
+        if config.policy not in ("cnn32", "lite"):
+            raise ValueError("policy must be 'cnn32' or 'lite'")
         if config.training_device not in ("cpu", "cuda"):
             raise ValueError('training_device must be "cpu" or "cuda"')
         if config.cuda_memory_limit_mb is not None and (

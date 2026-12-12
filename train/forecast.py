@@ -1,0 +1,197 @@
+"""Value14 Swift 与 Lite Policy 共享冻结的四线码表和走方视角。"""
+from functools import cache
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+SIZE = 13
+DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
+N = SIZE * SIZE
+OFFSETS = (-4, -3, -2, -1, 1, 2, 3, 4)
+SCALE = 1024
+ORDER_SCALE = 256
+
+
+@cache
+def _dictionary():
+    codes = torch.arange(4**8)
+    places = 4 ** torch.arange(8)
+    digits = codes[:, None] // places % 4
+    edge = (digits == 3).int()
+    valid = (edge[:, :4].diff() <= 0).all(1) & (edge[:, 4:].diff() >= 0).all(1)
+    # 边界只能出现在两端。正反读法共享同一行，交换棋色另查一行。
+    canonical = torch.where(valid, torch.minimum(codes, digits @ places.flip(0)), 0)
+    keys, ids = canonical.unique(sorted=True, return_inverse=True)
+    swap = ids[((keys & 0x5555) << 1) | ((keys & 0xAAAA) >> 1)]
+    return ids, swap, digits[keys]
+
+
+def _compile_lines(value):
+    """仅转换原始权重时运行一次编码器，保留原始整数舍入。"""
+    digits = _dictionary()[2]
+    windows = digits.unfold(1, 4, 1)
+    features = [F.one_hot(digits, 4).flatten(1).float()]
+    for color in (1, 2):
+        clear = ((windows == color) | (windows == 0)).all(2)
+        count = (windows == color).sum(2) * clear
+        hist = F.one_hot(count, 5)[:, :, 1:].sum(1).float()
+        features.extend((hist / 3, (hist > 0).float(), (hist >= 2).float()))
+        if color == 1:
+            prior = torch.stack((hist[:, 3] > 0, hist[:, 2] > 0, hist[:, 2] >= 2, hist[:, 1] >= 2), 1)
+    x = F.linear(torch.cat(features, 1), value.pop("encoder.0.weight"), value.pop("encoder.0.bias"))
+    x = F.linear(F.silu(x), value.pop("encoder.2.weight"))
+    active = ((digits == 1) | (digits == 2)).any(1, keepdim=True)
+    rows = (x + value.pop("detail") + F.pad(prior.float(), (0, 12)) * .45) * active + value.pop("offset")
+    return (rows * SCALE).clamp(-4095, 4095).round() / SCALE
+
+
+class _SymmetricConv(nn.Module):
+    def __init__(self, dilation):
+        super().__init__()
+        self.dilation = dilation
+        self.weight = nn.Parameter(torch.randn(16, 16, 3) / 12)
+        self.register_buffer("index", torch.tensor([[2, 1, 2], [1, 0, 1], [2, 1, 2]]), persistent=False)
+
+    def forward(self, x):
+        kernel = self.weight[:, :, self.index].contiguous(memory_format=torch.channels_last)
+        return F.conv2d(x, kernel, dilation=self.dilation, padding=self.dilation)
+
+
+class _Lite(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stem = nn.Linear(35, 16)
+        self.blocks = nn.ModuleList(
+            nn.Sequential(nn.GroupNorm(8, 16), nn.SiLU(), _SymmetricConv(1),
+                          nn.GroupNorm(8, 16), nn.SiLU(), _SymmetricConv(2))
+            for _ in range(2)
+        )
+        self.policy = nn.Linear(16, 1, bias=False)
+
+    def forward(self, active, occupancy):
+        x = self.stem(torch.cat((active, occupancy), -1))
+        x = x.view(len(x), SIZE, SIZE, 16).permute(0, 3, 1, 2)
+        for block in self.blocks:
+            x = x + block(x)
+        spatial = x.flatten(2).transpose(1, 2)
+        return self.policy(spatial).squeeze(-1), spatial
+
+
+class _WindowPass(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.message = nn.Sequential(nn.Linear(34, 32), nn.SiLU(), nn.Linear(32, 32))
+        self.update = nn.Sequential(nn.Linear(64, 32), nn.SiLU())
+
+    def forward(self, h, incidence, counts, free):
+        msg = self.message(torch.cat(((incidence @ h) / 5, counts / 4), -1))
+        shared = incidence.T @ (msg * free)
+        return h + self.update(torch.cat((h, shared / 5), -1))
+
+
+class _Swift(nn.Module):
+    def __init__(self):
+        super().__init__()
+        windows = torch.tensor([
+            [(r + i*dr)*SIZE + c + i*dc for i in range(5)]
+            for dr, dc in DIRECTIONS for r in range(SIZE) for c in range(SIZE)
+            if 0 <= r + 4*dr < SIZE and 0 <= c + 4*dc < SIZE
+        ])
+        self.register_buffer("incidence", torch.zeros(len(windows), N).scatter_(1, windows, 1.), persistent=False)
+        self.norm = nn.LayerNorm(16)
+        self.embed = nn.Sequential(nn.Linear(51, 32), nn.SiLU(), nn.Linear(32, 32), nn.SiLU())
+        self.attack = _WindowPass()
+        self.first = nn.Linear(32, 1, bias=False)
+        self.intent = nn.Linear(32, 32)
+        self.answer = _WindowPass()
+        self.second = nn.Linear(32, 1, bias=False)
+        self.attention = nn.Linear(32, 32)
+        self.output = nn.Sequential(nn.Linear(165, 64), nn.SiLU(), nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, 3))
+
+    def forward(self, occupancy, raw, active, pooled, spatial, policy):
+        empty = occupancy[:, :, 0]
+        count = (~empty).sum(1, keepdim=True)
+        counts = self.incidence @ occupancy[:, :, 1:].float()
+        free = counts.amin(2, keepdim=True) == 0
+        h = self.embed(torch.cat((active, self.norm(spatial), occupancy), 2))
+        a = self.attack(h, self.incidence, counts, free)
+        first = (policy + self.first(a).squeeze(-1)).masked_fill(~empty, -1e9)
+        p = first.softmax(1) * empty
+        # 估值内部的第二步预测按剩余空闲概率降权，不替换对外排序分。
+        b = self.answer(a + self.intent(a)*p.unsqueeze(-1), self.incidence, counts, free)
+        second = self.second(b).squeeze(-1) + (1 - p).clamp_min(1e-6).log()
+        q = second.masked_fill(~empty, -1e9).softmax(1) * empty
+        weight = self.attention(b).masked_fill(~empty.unsqueeze(-1), -1e9).softmax(1)
+        masked = b * empty.unsqueeze(-1)
+        return self.output(torch.cat((
+            pooled.log1p(), raw.softmax(1), count / N, (count % 2).float(),
+            (p.unsqueeze(-1)*a).sum(1), (q.unsqueeze(-1)*b).sum(1),
+            (weight*masked).sum(1), masked.amax(1),
+        ), 1))
+
+
+class Forecast(nn.Module):
+    """四线底座和原排序表固定，只训练 Lite 空间塔与 Swift 估值修正头。"""
+
+    def __init__(self):
+        super().__init__()
+        ids, swap, _ = _dictionary()
+        neighbors = torch.tensor([
+            [[(r + k*dr)*SIZE + c + k*dc if 0 <= r+k*dr < SIZE and 0 <= c+k*dc < SIZE else N
+              for k in OFFSETS] for dr, dc in DIRECTIONS]
+            for r in range(SIZE) for c in range(SIZE)
+        ])
+        self.register_buffer("neighbors", neighbors, persistent=False)
+        self.register_buffer("places", 4 ** torch.arange(8, dtype=torch.int32), persistent=False)
+        self.register_buffer("ids", ids, persistent=False)
+        self.register_buffer("swap", swap, persistent=False)
+        self.register_buffer("lines", torch.zeros(len(swap), 16))
+        self.register_buffer("order", torch.zeros(len(swap)))
+        self.register_buffer("weight", torch.zeros(32))
+        self.head = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 3)).requires_grad_(False)
+        self.tower = _Lite()
+        self.correction = _Swift()
+
+    @classmethod
+    @torch.no_grad()
+    def from_original(cls, path: Path):
+        source = torch.load(path, map_location="cpu", weights_only=True)
+        if source["kind"] != "swift":
+            raise ValueError("需要 Value14 Swift 权重")
+        state = {k.removeprefix("frozen."): v for k, v in source["state"].items()}
+        value = {k[6:]: state.pop(k) for k in list(state) if k.startswith("value.")}
+        if value.pop("base_scale").item() != 0:
+            raise ValueError("四线底座必须独立估值")
+        state["lines"] = _compile_lines(value)
+        state["order"] = (state.pop("order.table") * ORDER_SCALE).clamp(-32768, 32767).round()
+        state["weight"] = (state.pop("order.weight") * SCALE).clamp(-3072, 3072).round()
+        model = cls()
+        model.load_state_dict({**state, **value})
+        return model.eval()
+
+    def encode(self, stones, turns):
+        cells = stones.to(device=self.lines.device, dtype=torch.uint8)
+        white = turns.to(self.lines.device).view(-1, 1) == 2
+        return torch.where(white & (cells != 0), 3 - cells, cells)
+
+    def joint(self, board):
+        digits = F.pad(board, (0, 1), value=3)[:, self.neighbors]
+        ids = self.ids[(digits * self.places).sum(3, dtype=torch.int32)]
+        pair = torch.stack((ids, self.swap[ids]), -1)
+        axes = self.lines.index_select(0, pair.flatten()).view(len(board), N, 4, 32)
+        active = axes.sum(2).relu()
+        occupancy = torch.stack([board == i for i in range(3)], -1)
+        pooled = (active.square() * occupancy[:, :, :1]).sum(1)
+        raw = self.head(pooled)
+        # 整数点积及向零截断与原生排序保持一致。
+        dot = ((active * SCALE).int() * self.weight.int()).sum(-1, dtype=torch.int32)
+        cross = torch.div(dot, SCALE*SCALE // ORDER_SCALE, rounding_mode="trunc")
+        base = (self.order[ids].sum(2) + cross) / ORDER_SCALE
+        delta, spatial = self.tower(active, occupancy)
+        policy = (base + delta).masked_fill(board != 0, -1e9)
+        return raw + self.correction(occupancy, raw, active, pooled, spatial, policy), policy
+
+    def forward(self, board):
+        return self.joint(board)[0]

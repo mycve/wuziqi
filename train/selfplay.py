@@ -19,8 +19,9 @@ from time import perf_counter, process_time
 import torch
 from torch.nn import functional as F
 
+from .forecast import Forecast
 from .mcts import Mcts
-from .policy import PolicyNetwork, policy_planes
+from .policy import PolicyNetwork, load_networks, network_weights, policy_planes
 from .replay import Replay, Sample, read_samples
 from .rules import CELL_COUNT, Rules
 from .run_config import EarlyStopConfig, RunConfig
@@ -35,6 +36,7 @@ RoundMetrics = dict[str, str | int | float | None | dict[str, float | None]]
 LEARNING_RATE = 0.0005
 MIN_LEARNING_RATE = 0.00005
 LEARNING_RATE_DECAY = 0.5 ** (1 / 100)
+LITE_WEIGHTS = Path(__file__).resolve().parents[1] / "models" / "value14-lite.pt"
 
 
 class TrainingPlateau:
@@ -66,7 +68,7 @@ class TrainingPlateau:
 
 
 def batch_losses(
-    policy: PolicyNetwork, value: ValueNetwork, batch: list[Sample],
+    policy: torch.nn.Module, value: ValueNetwork | Forecast, batch: list[Sample],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     stones = torch.tensor([sample.stones for sample in batch])
     turns = torch.tensor([sample.to_move for sample in batch])
@@ -74,21 +76,23 @@ def batch_losses(
     visits = torch.tensor([s.visits for s in batch], dtype=torch.float32)
     target_policy = visits / visits.sum(dim=1, keepdim=True)
     wdl = torch.tensor([s.wdl for s in batch])
-    device = value.accumulator_bias.device
-
-    legal = legal.to(device)
-    target_policy = target_policy.to(device)
-    logits = policy(policy_planes(stones, turns).to(device))
+    features = value.encode(stones, turns)
+    device = features.device
+    if isinstance(value, Forecast):
+        wdl_logits, logits = value.joint(features)
+    else:
+        logits = policy(policy_planes(stones, turns).to(device))
+        wdl_logits = value(features)
     move_loss = F.cross_entropy(
-        logits.masked_fill(~legal, torch.finfo(logits.dtype).min), target_policy,
+        logits.masked_fill(~legal.to(device), torch.finfo(logits.dtype).min), target_policy.to(device),
     )
-    value_loss = F.cross_entropy(value(value.encode(stones, turns)), wdl.to(device))
+    value_loss = F.cross_entropy(wdl_logits, wdl.to(device))
     return move_loss, value_loss
 
 
 def train_batch(
-    policy: PolicyNetwork,
-    value: ValueNetwork,
+    policy: torch.nn.Module,
+    value: ValueNetwork | Forecast,
     policy_optimizer: torch.optim.Optimizer,
     value_optimizer: torch.optim.Optimizer,
     batch: list[Sample],
@@ -96,8 +100,7 @@ def train_batch(
     move_loss, value_loss = batch_losses(policy, value, batch)
     policy_optimizer.zero_grad()
     value_optimizer.zero_grad()
-    move_loss.backward()
-    value_loss.backward()
+    (move_loss + value_loss).backward()
     losses = tuple(torch.stack((move_loss.detach(), value_loss.detach())).tolist())
     if not all(map(isfinite, losses)):
         raise RuntimeError(f"non-finite training loss: {losses}")
@@ -108,7 +111,7 @@ def train_batch(
 
 @torch.inference_mode()
 def validate(
-    policy: PolicyNetwork, value: ValueNetwork, samples: list[Sample], batch_size: int,
+    policy: torch.nn.Module, value: ValueNetwork | Forecast, samples: list[Sample], batch_size: int,
 ) -> tuple[float, float]:
     policy.eval()
     value.eval()
@@ -168,8 +171,8 @@ def save_round(
     output: Path,
     games: list[Game] | Path,
     metrics: RoundMetrics,
-    policy: PolicyNetwork,
-    value: ValueNetwork,
+    policy: torch.nn.Module,
+    value: ValueNetwork | Forecast,
     policy_optimizer: torch.optim.Optimizer,
     value_optimizer: torch.optim.Optimizer,
     budget: tuple[float, float] | None = None,
@@ -182,8 +185,10 @@ def save_round(
             records.hardlink_to(games)
         else:
             write_games(records, games)
-        torch.save(policy.state_dict(), stage / "policy.pt")
-        torch.save(value.state_dict(), stage / "value.pt")
+        policy_weights, value_weights = network_weights(policy, value)
+        if policy_weights:
+            torch.save(policy_weights, stage / "policy.pt")
+        torch.save(value_weights, stage / "value.pt")
         torch.save(
             {"policy": policy_optimizer.state_dict(), "value": value_optimizer.state_dict()},
             stage / "optimizers.pt",
@@ -263,8 +268,13 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
 
     torch.set_num_threads(config.torch_threads)
     torch.manual_seed(config.seed)
-    policy = PolicyNetwork()
-    value = ValueNetwork()
+    lite = config.policy == "lite"
+    if completed or lite:
+        policy, value = load_networks(completed[-1][1] if completed else LITE_WEIGHTS)
+        if isinstance(value, Forecast) != lite:
+            parser.error("训练网络与已有检查点不一致，请为新网络指定独立的 output 目录")
+    else:
+        policy, value = PolicyNetwork(), ValueNetwork()
     if config.training_device == "cuda" and not torch.cuda.is_available():
         parser.error("training_device = cuda requires an available CUDA device")
     inference_policy, inference_value = policy, value
@@ -275,13 +285,19 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             if limit > free:
                 parser.error(f"CUDA has only {free // 1024**2} MiB free for the configured allocator limit")
             torch.cuda.set_per_process_memory_fraction(limit / total)
-        inference_policy = deepcopy(policy).eval()
-        inference_value = deepcopy(value).eval()
-        policy.to("cuda")
+        inference_policy, inference_value = deepcopy((policy, value))
+        inference_policy.eval()
+        inference_value.eval()
+        if not lite:
+            policy.to("cuda")
         value.to("cuda")
         print(f"CUDA 参数更新 | {torch.cuda.get_device_name()}", flush=True)
-    policy_optimizer = torch.optim.AdamW(policy.parameters(), lr=LEARNING_RATE)
-    value_optimizer = torch.optim.AdamW(value.parameters(), lr=LEARNING_RATE)
+    # Lite 塔也被 Value14 用于预测两步应手，同一组参数只能由一个优化器更新。
+    initial_rate = 0.0003 if lite else LEARNING_RATE
+    policy_scale = 0.4 if lite else 1.0
+    value_head = value.correction if isinstance(value, Forecast) else value
+    policy_optimizer = torch.optim.AdamW(policy.parameters(), lr=initial_rate * policy_scale)
+    value_optimizer = torch.optim.AdamW(value_head.parameters(), lr=initial_rate)
     replay = Replay(config.replay_capacity)
     remaining = config.replay_capacity
     replay_paths = []
@@ -295,8 +311,6 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
     previous_round = 0
     if completed:
         previous_round, checkpoint, _ = completed[-1]
-        policy.load_state_dict(torch.load(checkpoint / "policy.pt", map_location="cpu", weights_only=True))
-        value.load_state_dict(torch.load(checkpoint / "value.pt", map_location="cpu", weights_only=True))
         optimizer_file = checkpoint / "optimizers.pt"
         if optimizer_file.is_file():
             states = torch.load(optimizer_file, map_location="cpu", weights_only=True)
@@ -313,9 +327,6 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             requests = [(i, list(path)) for i, path in enumerate(opening_pool[start:start + coordinator_slots])]
             if any(position.outcome != "live" for position in rules.positions(requests)):
                 parser.error("opening_pool contains a terminal board")
-        if config.training_device == "cuda":
-            inference_policy.load_state_dict(policy.state_dict())
-            inference_value.load_state_dict(value.state_dict())
         mcts = Mcts(rules, inference_policy, inference_value, config.exploration)
         worker_threads = config.selfplay_worker_threads if workers > 1 else config.torch_threads
         context = get_context("spawn")
@@ -326,7 +337,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         published = None
         if continuous:
             published = PublishedWeights(
-                context.Value("q", previous_round), inference_policy.state_dict(), inference_value.state_dict(),
+                context.Value("q", previous_round), *network_weights(inference_policy, inference_value),
             )
         executor = stack.enter_context(ProcessPoolExecutor(
             max_workers=workers, mp_context=context,
@@ -418,12 +429,11 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             updates_started = perf_counter()
             new_positions = int(game_stats["positions"])
 
-            learning_rate = LEARNING_RATE if previous_learning_rate is None else max(
+            learning_rate = initial_rate if previous_learning_rate is None else max(
                 MIN_LEARNING_RATE, float(previous_learning_rate) * LEARNING_RATE_DECAY,
             )
-            for optimizer in (policy_optimizer, value_optimizer):
-                for group in optimizer.param_groups:
-                    group["lr"] = learning_rate
+            policy_optimizer.param_groups[0]["lr"] = learning_rate * policy_scale
+            value_optimizer.param_groups[0]["lr"] = learning_rate
             policy.train()
             value.train()
             losses = []
@@ -455,6 +465,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 ),
                 "optimizer_seconds": optimizer_seconds,
                 "learning_rate": learning_rate,
+                "policy_learning_rate": learning_rate * policy_scale,
                 "replay_positions": len(replay),
                 "replay_capacity": config.replay_capacity,
                 "games_per_worker_min": per_worker,
@@ -506,10 +517,11 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 break
             if pipeline is not None:
                 assert published is not None
-                published.publish(index, policy.state_dict(), value.state_dict())
+                published.publish(index, *network_weights(policy, value))
                 pipeline.committed(index)
             elif config.training_device == "cuda":
-                inference_policy.load_state_dict(policy.state_dict())
+                if not lite:
+                    inference_policy.load_state_dict(policy.state_dict())
                 inference_value.load_state_dict(value.state_dict())
             reserve = max(3.0, (perf_counter() - updates_started) * 1.3)
             previous_round = index

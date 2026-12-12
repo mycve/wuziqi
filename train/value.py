@@ -5,13 +5,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-SIZE = 13
+from .forecast import DIRECTIONS, SIZE, Forecast
+
 WINDOW_SIZE = 6
 PATTERNS = 4**WINDOW_SIZE
 ACCUMULATOR = 128
 HIDDEN = 32
 ACCUMULATOR_SCALE = 1.0 / 16.0
-DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
 
 
 def _windows() -> tuple[tuple[int, ...], ...]:
@@ -146,11 +146,15 @@ class ValueNetwork(nn.Module):
         return forward
 
 
-def value_from_weights(weights: Mapping[str, torch.Tensor]) -> ValueNetwork:
-    model = ValueNetwork()
+def value_from_weights(weights: Mapping[str, torch.Tensor]) -> ValueNetwork | Forecast:
+    model = Forecast() if "lines" in weights else ValueNetwork()
     model.load_state_dict(weights)
     return model
 
 
-def load_value(path: Path) -> ValueNetwork:
+def value_path(checkpoint: Path) -> Path:
+    return checkpoint / "value.pt" if checkpoint.is_dir() else checkpoint
+
+
+def load_value(path: Path) -> ValueNetwork | Forecast:
     return value_from_weights(torch.load(path, map_location="cpu", weights_only=True))

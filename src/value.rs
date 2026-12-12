@@ -7,13 +7,15 @@ use crate::board::{Board, CELL_COUNT, DIRECTIONS, MoveError, Player, SIZE, Squar
 use crate::search::threats::ThreatTable;
 #[cfg(target_arch = "x86_64")]
 mod avx;
+mod forecast;
+mod lite;
 mod pt;
 
 const WINDOW_SIZE: usize = 6;
 // Each diagonal direction has SIZE² interior starts and 2*SIZE-1 boundary
 // starts per step of padding. Rows and columns have SIZE boundary starts.
 pub const VALUE_WINDOW_COUNT: usize = 4 * CELL_COUNT + 2 * (WINDOW_SIZE - 1) * (3 * SIZE - 1);
-pub const DEFAULT_VALUE_PATH: &str = "value.pt";
+pub const DEFAULT_VALUE_PATH: &str = "models/value14-lite.pt";
 const PATTERNS: usize = 4_usize.pow(WINDOW_SIZE as u32);
 const ACCUMULATOR: usize = 128;
 const HIDDEN: usize = 32;
@@ -135,7 +137,14 @@ pub struct Wdl {
     pub loss: f32,
 }
 
-pub struct ValueModel {
+pub struct ValueModel(Backend);
+
+enum Backend {
+    Motif(Box<Motif>),
+    Lite(Box<lite::Lite>),
+}
+
+struct Motif {
     embedding: Vec<[f32; ACCUMULATOR]>,
     accumulator_bias: [f32; ACCUMULATOR],
     hidden_weight: [[f32; HIDDEN]; ACCUMULATOR],
@@ -157,7 +166,7 @@ impl ValueModel {
 
     #[cfg(test)]
     pub(crate) fn neutral() -> Self {
-        Self {
+        Self(Backend::Motif(Box::new(Motif {
             embedding: vec![[0.0; ACCUMULATOR]; PATTERNS],
             accumulator_bias: [0.0; ACCUMULATOR],
             hidden_weight: [[0.0; HIDDEN]; ACCUMULATOR],
@@ -166,26 +175,36 @@ impl ValueModel {
             output_bias: [0.0; OUTPUTS],
             #[cfg(target_arch = "x86_64")]
             use_avx: std::is_x86_feature_detected!("avx"),
-        }
+        })))
     }
 
     /// Compute WDL from scratch in the current player's perspective.
     pub fn evaluate(&self, board: &Board) -> Wdl {
-        let (_, sums) = self.rebuild(board);
-        self.predict(&sums[board.to_move() as usize])
+        self.position(board.clone()).evaluate()
     }
 
     pub fn position(&self, board: Board) -> ValuePosition<'_> {
-        let (codes, sums) = self.rebuild(&board);
+        let evaluator = match &self.0 {
+            Backend::Motif(model) => {
+                let (codes, sums) = model.rebuild(&board);
+                Evaluator::Motif(Box::new(MotifPosition {
+                    model,
+                    codes,
+                    sums,
+                    history: Vec::new(),
+                }))
+            }
+            Backend::Lite(model) => Evaluator::Lite(model, Box::new(lite::Codes::new(&board))),
+        };
         ValuePosition {
-            model: self,
             board,
-            codes,
-            sums,
-            history: Vec::new(),
+            evaluator,
+            ply: 0,
         }
     }
+}
 
+impl Motif {
     fn rebuild(&self, board: &Board) -> (Vec<[usize; 2]>, Accumulators) {
         // Sum against the folded empty-board offset before rounding to f32.
         let mut sums = [self.accumulator_bias.map(f64::from); 2];
@@ -234,6 +253,12 @@ impl ValueModel {
             *value = (*value + bias).clamp(0.0, 1.0);
         }
         let logits = dense(&self.output_weight, &self.output_bias, &hidden);
+        Wdl::from_logits(logits)
+    }
+}
+
+impl Wdl {
+    fn from_logits(logits: [f32; 3]) -> Self {
         let max_logit = logits.into_iter().fold(f32::NEG_INFINITY, f32::max);
         let weights = logits.map(|logit| (logit - max_logit).exp());
         let normalizer: f32 = weights.iter().sum();
@@ -258,8 +283,18 @@ fn dense<const IN: usize, const OUT: usize>(
 }
 
 pub struct ValuePosition<'model> {
-    model: &'model ValueModel,
     board: Board,
+    evaluator: Evaluator<'model>,
+    ply: usize,
+}
+
+enum Evaluator<'model> {
+    Motif(Box<MotifPosition<'model>>),
+    Lite(&'model lite::Lite, Box<lite::Codes>),
+}
+
+struct MotifPosition<'model> {
+    model: &'model Motif,
     codes: Vec<[usize; 2]>,
     sums: Accumulators,
     history: Vec<Accumulators>,
@@ -271,8 +306,33 @@ impl ValuePosition<'_> {
     }
 
     pub fn evaluate(&self) -> Wdl {
-        self.model
-            .predict(&self.sums[self.board.to_move() as usize])
+        match &self.evaluator {
+            Evaluator::Motif(pos) => pos.model.predict(&pos.sums[self.board.to_move() as usize]),
+            Evaluator::Lite(model, codes) => {
+                model.evaluate(&self.board, codes, &mut [0.0; CELL_COUNT])
+            }
+        }
+    }
+
+    /// 一次前向获得当前走方的胜和负概率与全部落点的排序分。
+    pub fn evaluate_with_policy(&self) -> Option<(Wdl, [f32; CELL_COUNT])> {
+        let Evaluator::Lite(model, codes) = &self.evaluator else {
+            return None;
+        };
+        let mut logits = [0.0; CELL_COUNT];
+        let wdl = model.evaluate(&self.board, codes, &mut logits);
+        Some((wdl, logits))
+    }
+
+    pub(crate) fn scout_value(&self) -> Wdl {
+        match &self.evaluator {
+            Evaluator::Lite(model, codes) => model.base(&self.board, codes),
+            Evaluator::Motif(_) => self.evaluate(),
+        }
+    }
+
+    pub(crate) fn has_policy(&self) -> bool {
+        matches!(self.evaluator, Evaluator::Lite(..))
     }
 
     pub(crate) fn play_with_threats(
@@ -289,26 +349,10 @@ impl ValuePosition<'_> {
     pub fn play(&mut self, square: Square) -> Result<(), MoveError> {
         let player = self.board.to_move();
         self.board.play(square)?;
-        self.history.push(self.sums);
-        let digits = player_digits(player);
-        let features = features();
-        let links = &features.links[square.row() * SIZE + square.col()];
-        let rows = &self.model.embedding;
-        #[cfg(target_arch = "x86_64")]
-        if self.model.use_avx {
-            // The AVX kernel updates the same codes and accumulator in link order.
-            unsafe { avx::update_global(rows, &mut self.codes, &mut self.sums, links, digits) };
-            return Ok(());
-        }
-        for &link in links {
-            let codes = &mut self.codes[link.window];
-            for ((code, sum), digit) in codes.iter_mut().zip(&mut self.sums).zip(digits) {
-                let old = *code;
-                *code += digit * link.place;
-                for ((slot, old), new) in sum.iter_mut().zip(&rows[old]).zip(&rows[*code]) {
-                    *slot += new - old;
-                }
-            }
+        self.ply += 1;
+        match &mut self.evaluator {
+            Evaluator::Motif(pos) => pos.play(square, player),
+            Evaluator::Lite(_, codes) => codes.toggle(square, player),
         }
         Ok(())
     }
@@ -321,18 +365,49 @@ impl ValuePosition<'_> {
 
     /// Undo moves made through this position, down to its initial board.
     pub fn undo(&mut self) -> Option<Square> {
-        let sums = self.history.pop()?;
-        let square = self
-            .board
-            .undo()
-            .expect("accumulator and board histories agree");
-        let digits = player_digits(self.board.to_move());
+        self.ply = self.ply.checked_sub(1)?;
+        let square = self.board.undo()?;
+        let player = self.board.to_move();
+        match &mut self.evaluator {
+            Evaluator::Motif(pos) => pos.undo(square, player),
+            Evaluator::Lite(_, codes) => codes.toggle(square, player),
+        }
+        Some(square)
+    }
+}
+
+impl MotifPosition<'_> {
+    fn play(&mut self, square: Square, player: Player) {
+        self.history.push(self.sums);
+        let digits = player_digits(player);
+        let features = features();
+        let links = &features.links[square.row() * SIZE + square.col()];
+        let rows = &self.model.embedding;
+        #[cfg(target_arch = "x86_64")]
+        if self.model.use_avx {
+            // The AVX kernel updates the same codes and accumulator in link order.
+            unsafe { avx::update_global(rows, &mut self.codes, &mut self.sums, links, digits) };
+            return;
+        }
+        for &link in links {
+            let codes = &mut self.codes[link.window];
+            for ((code, sum), digit) in codes.iter_mut().zip(&mut self.sums).zip(digits) {
+                let old = *code;
+                *code += digit * link.place;
+                for ((slot, old), new) in sum.iter_mut().zip(&rows[old]).zip(&rows[*code]) {
+                    *slot += new - old;
+                }
+            }
+        }
+    }
+
+    fn undo(&mut self, square: Square, player: Player) {
+        let digits = player_digits(player);
         for &link in &features().links[square.row() * SIZE + square.col()] {
             for (code, digit) in self.codes[link.window].iter_mut().zip(digits) {
                 *code -= digit * link.place;
             }
         }
-        self.sums = sums;
-        Some(square)
+        self.sums = self.history.pop().unwrap();
     }
 }

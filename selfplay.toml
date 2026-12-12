@@ -1,5 +1,5 @@
-output = "target/alphazero-motif-cnn32-local"
-policy = "cnn32"
+output = "target/alphazero-value14-lite-local"
+policy = "lite"
 training_device = "cuda"
 opening_fraction = 0.0
 seed = 42

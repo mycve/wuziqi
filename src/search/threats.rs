@@ -353,6 +353,24 @@ impl ThreatTable {
         self.moves_from_priorities(previous_move, &self.priorities())
     }
 
+    pub(super) fn moves_from_policy(
+        &self,
+        previous_move: Option<Square>,
+        priority: &Priorities,
+        logits: &[f32; CELL_COUNT],
+    ) -> Vec<Square> {
+        let mut moves: Vec<_> = squares(self.empty).collect();
+        let score = |i: usize| logits[i] + priority[i] as f32 / 128.0;
+        moves.sort_unstable_by(|&a, &b| {
+            let (i, j) = (index(a), index(b));
+            (Some(b) == previous_move)
+                .cmp(&(Some(a) == previous_move))
+                .then_with(|| score(j).total_cmp(&score(i)))
+                .then_with(|| SORT_TIES[i].cmp(&SORT_TIES[j]))
+        });
+        moves
+    }
+
     pub(super) fn moves_from_priorities(
         &self,
         previous_move: Option<Square>,

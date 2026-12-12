@@ -11,8 +11,9 @@ from time import perf_counter, process_time
 
 import torch
 
+from .forecast import Forecast
 from .mcts import Mcts, SearchRoot
-from .policy import policy_from_weights
+from .policy import network_weights, policy_from_weights
 from .replay import Sample
 from .rules import DRAW, LOSS, WIN, Rules
 from .run_config import Exploration
@@ -179,13 +180,14 @@ def configure_worker(
 
 def selfplay_weights(mcts: Mcts) -> bytes:
     stream = BytesIO()
-    torch.save((mcts.policy.state_dict(), mcts.value.state_dict()), stream)
+    torch.save(network_weights(mcts.policy, mcts.value), stream)
     return stream.getvalue()
 
 
 def inference_engine(rules: Rules, exploration: Exploration | None, policy_weights, value_weights) -> Mcts:
-    policy = policy_from_weights(policy_weights).eval()
-    return Mcts(rules, policy, value_from_weights(value_weights).eval(), exploration)
+    value = value_from_weights(value_weights).eval()
+    policy = value.tower if isinstance(value, Forecast) else policy_from_weights(policy_weights).eval()
+    return Mcts(rules, policy, value, exploration)
 
 
 def play_shard(

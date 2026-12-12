@@ -6,7 +6,8 @@ from time import perf_counter
 
 import torch
 
-from .policy import PolicyNetwork, policy_planes
+from .forecast import Forecast
+from .policy import policy_planes
 from .rules import CELL_COUNT, SIZE, Position, Rules, SearchParameters
 from .run_config import Exploration
 from .value import ValueNetwork, batch_value_features
@@ -68,7 +69,7 @@ class SearchRoot:
 
 class Mcts:
     def __init__(
-        self, rules: Rules, policy: PolicyNetwork, value: ValueNetwork,
+        self, rules: Rules, policy: torch.nn.Module, value: ValueNetwork | Forecast,
         exploration: Exploration | None = Exploration(), *,
         deterministic: bool = False,
     ) -> None:
@@ -84,6 +85,8 @@ class Mcts:
         self.deterministic = deterministic
 
     def prepare_inference(self) -> None:
+        if isinstance(self.value, Forecast):
+            return
         self.value_forward = self.value.inference()
         self.policy_forward = self.policy.cpu_inference()
 
@@ -91,20 +94,22 @@ class Mcts:
         cells = bytearray().join(position.stones for position in positions)
         stones = torch.frombuffer(cells, dtype=torch.uint8).reshape(-1, CELL_COUNT)
         turns = torch.tensor([position.to_move for position in positions])
-        logits = self.policy_forward(policy_planes(stones, turns))
+        if isinstance(self.value, Forecast):
+            wdl, logits = self.value.joint(self.value.encode(stones, turns))
+        else:
+            logits = self.policy_forward(policy_planes(stones, turns))
+            codes = [position.value_codes for position in positions]
+            if all(code is not None for code in codes):
+                features = torch.frombuffer(
+                    bytearray().join(code for code in codes if code is not None), dtype=torch.int32
+                ).reshape(len(positions), -1)
+            else:
+                features = batch_value_features(stones, turns)
+            wdl = self.value_forward(features)
         if self.exploration is not None:
             logits = logits / self.exploration.nn_policy_temperature
         priors = logits.masked_fill(stones != 0, -torch.inf).softmax(dim=1)
-
-        codes = [position.value_codes for position in positions]
-        if all(code is not None for code in codes):
-            features = torch.frombuffer(
-                bytearray().join(code for code in codes if code is not None), dtype=torch.int32
-            ).reshape(len(positions), -1)
-        else:
-            features = batch_value_features(stones, turns)
-        wdl = self.value_forward(features).softmax(dim=1)
-        return torch.cat((priors, wdl), dim=1).to(dtype=torch.float64)
+        return torch.cat((priors, wdl.softmax(dim=1)), dim=1).to(dtype=torch.float64)
 
     @torch.inference_mode()
     def search(

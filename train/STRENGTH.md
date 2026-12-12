@@ -1,8 +1,22 @@
-# 固定棋力评测
+# 自博弈与棋力评测
 
-历史实验、运行踩坑及待验证解释见 [五子棋训练、搜索与评测经验](EXPERIENCE.md)。
+## Value14 与 Lite Policy
 
-先编译规则库，再指定基准权重和待晋级权重。权重路径应指向有 `policy.pt` 和 `value.pt` 的已完成轮次目录。
+在仓库根目录启动服务器自博弈。
+
+```sh
+./.venv/bin/python -m train.selfplay --config selfplay.server.toml
+```
+
+服务器配置采用纯 MCTS 自博弈，每手最多 256 次模拟，保留原有战术证明。CPU 进程用同一次网络前向得到落子先验和胜和负概率，GPU 用访问分布和终局结果更新网络。训练不调用 AB 复排或 Rapfi。
+
+首次训练从 `models/value14-lite.pt` 启动。这是 Value14 Swift 的 sguard0 权重与配套 Lite Policy，已将冻结的四线编码器折叠为码表。只更新两步估值修正头和策略空间塔，初始学习率分别为 0.00030 和 0.00012。服务器输出目录为 `target/alphazero-value14-lite-server`，再次运行会接续已完成的轮次。
+
+每轮的 `value.pt` 同时保存两个网络，`optimizers.pt` 保存两组优化器状态。命令行和 Web 默认读取仓库内的起始权重，使用 `--value <轮次目录>/value.pt` 指定新权重。实战使用纯 AB，Lite 参与根走法排序，主变叶节点评估使用完整 Value14，零窗口试探用四线底座快速估值。
+
+## 固定棋力评测
+
+先编译规则库，再指定基准权重和待晋级权重。新模型可传联合权重文件或轮次目录。旧 CNN32 轮次需要目录内同时存在 `policy.pt` 和 `value.pt`。
 
 ```text
 cargo build --release -p wuziqi-rules

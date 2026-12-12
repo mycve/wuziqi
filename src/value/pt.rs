@@ -4,7 +4,10 @@ use std::io::{self, Cursor, Read};
 use repugnant_pickle::{SequenceType, Value, evaluate, ops::PickleOp, parse_ops};
 use zip::ZipArchive;
 
-use super::{ACCUMULATOR, HIDDEN, OUTPUTS, PATTERNS, ValueModel, WINDOW_SIZE, features};
+use super::{
+    ACCUMULATOR, Backend, HIDDEN, Motif, OUTPUTS, PATTERNS, ValueModel, WINDOW_SIZE, features,
+    lite::Lite,
+};
 
 const MOTIF_RESIDUAL: usize = 16;
 
@@ -81,13 +84,13 @@ impl Tensor {
     }
 }
 
-struct Checkpoint<'a> {
+pub(super) struct Weights<'a> {
     zip: ZipArchive<Cursor<&'a [u8]>>,
     prefix: String,
     tensors: HashMap<String, Tensor>,
 }
 
-impl<'a> Checkpoint<'a> {
+impl<'a> Weights<'a> {
     fn new(bytes: &'a [u8]) -> io::Result<Self> {
         let mut zip = ZipArchive::new(Cursor::new(bytes))
             .map_err(|err| invalid(format!("invalid PyTorch archive: {err}")))?;
@@ -156,7 +159,7 @@ impl<'a> Checkpoint<'a> {
         })
     }
 
-    fn tensor(&mut self, name: &str, shape: &[usize]) -> io::Result<Vec<f32>> {
+    pub(super) fn tensor(&mut self, name: &str, shape: &[usize]) -> io::Result<Vec<f32>> {
         let malformed = || {
             invalid(format!(
                 "expected a contiguous float32 tensor {name} with shape {shape:?}"
@@ -200,7 +203,7 @@ impl<'a> Checkpoint<'a> {
         Ok(values)
     }
 
-    fn rows<const WIDTH: usize>(
+    pub(super) fn rows<const WIDTH: usize>(
         &mut self,
         name: &str,
         height: usize,
@@ -233,7 +236,7 @@ fn tactical(code: usize) -> bool {
     })
 }
 
-fn motif_rows(weights: &mut Checkpoint<'_>) -> io::Result<Vec<[f32; ACCUMULATOR]>> {
+fn motif_rows(weights: &mut Weights<'_>) -> io::Result<Vec<[f32; ACCUMULATOR]>> {
     let four = weights.rows::<ACCUMULATOR>("motif4.weight", 1 << 8)?;
     let five = weights.rows::<ACCUMULATOR>("motif5.weight", 1 << 10)?;
     let mut ids = [0; PATTERNS];
@@ -266,7 +269,12 @@ fn motif_rows(weights: &mut Checkpoint<'_>) -> io::Result<Vec<[f32; ACCUMULATOR]
 }
 
 pub(super) fn load(bytes: &[u8]) -> io::Result<ValueModel> {
-    let mut checkpoint = Checkpoint::new(bytes)?;
+    let mut checkpoint = Weights::new(bytes)?;
+    if checkpoint.tensors.contains_key("lines") {
+        return Ok(ValueModel(Backend::Lite(Box::new(Lite::load(
+            &mut checkpoint,
+        )?))));
+    }
     let scale = checkpoint.tensor("accumulator_scale", &[])?[0];
     let mut embedding = motif_rows(&mut checkpoint)?;
     for weight in embedding.iter_mut().flatten() {
@@ -289,7 +297,7 @@ pub(super) fn load(bytes: &[u8]) -> io::Result<ValueModel> {
     if !accumulator_bias.iter().all(|value| value.is_finite()) {
         return Err(invalid("non-finite folded Value accumulator"));
     }
-    Ok(ValueModel {
+    Ok(ValueModel(Backend::Motif(Box::new(Motif {
         embedding,
         accumulator_bias,
         hidden_weight,
@@ -307,5 +315,5 @@ pub(super) fn load(bytes: &[u8]) -> io::Result<ValueModel> {
             .unwrap(),
         #[cfg(target_arch = "x86_64")]
         use_avx: std::is_x86_feature_detected!("avx"),
-    })
+    }))))
 }

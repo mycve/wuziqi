@@ -1,11 +1,13 @@
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from pathlib import Path
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .value import SIZE
+from .forecast import Forecast
+from .value import SIZE, ValueNetwork, load_value, value_path
 
 
 def policy_planes(stones: torch.Tensor, to_move: torch.Tensor) -> torch.Tensor:
@@ -47,3 +49,17 @@ def policy_from_weights(weights: Mapping[str, torch.Tensor]) -> PolicyNetwork:
     policy = PolicyNetwork()
     policy.load_state_dict(weights)
     return policy
+
+
+def load_networks(checkpoint: Path) -> tuple[nn.Module, ValueNetwork | Forecast]:
+    path = value_path(checkpoint)
+    value = load_value(path)
+    if isinstance(value, Forecast):
+        return value.tower, value
+    weights = torch.load(path.with_name("policy.pt"), map_location="cpu", weights_only=True)
+    return policy_from_weights(weights), value
+
+
+def network_weights(policy: nn.Module, value: ValueNetwork | Forecast):
+    # Value14 的单份快照已包含排序塔，避免分发和落盘两份可能不一致的权重。
+    return ({} if isinstance(value, Forecast) else policy.state_dict()), value.state_dict()
