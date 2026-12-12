@@ -78,6 +78,7 @@ class Mcts:
         self.policy_forward = policy
         self.value = value
         self.value_forward = value
+        self.joint_forward = value.joint if isinstance(value, Forecast) else None
         self.exploration = (
             replace(exploration, dirichlet_fraction=0.0)
             if deterministic and exploration is not None else exploration
@@ -86,6 +87,7 @@ class Mcts:
 
     def prepare_inference(self) -> None:
         if isinstance(self.value, Forecast):
+            self.joint_forward = self.value.cpu_inference()
             return
         self.value_forward = self.value.inference()
         self.policy_forward = self.policy.cpu_inference()
@@ -94,8 +96,8 @@ class Mcts:
         cells = bytearray().join(position.stones for position in positions)
         stones = torch.frombuffer(cells, dtype=torch.uint8).reshape(-1, CELL_COUNT)
         turns = torch.tensor([position.to_move for position in positions])
-        if isinstance(self.value, Forecast):
-            wdl, logits = self.value.joint(self.value.encode(stones, turns))
+        if self.joint_forward is not None:
+            wdl, logits = self.joint_forward(self.value.encode(stones, turns))
         else:
             logits = self.policy_forward(policy_planes(stones, turns))
             codes = [position.value_codes for position in positions]

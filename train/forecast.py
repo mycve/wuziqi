@@ -1,5 +1,5 @@
 """Value14 Swift 与 Lite Policy 共享冻结的四线码表和走方视角。"""
-from functools import cache
+from functools import cache, lru_cache, partial
 from pathlib import Path
 
 import torch
@@ -12,6 +12,23 @@ N = SIZE * SIZE
 OFFSETS = (-4, -3, -2, -1, 1, 2, 3, 4)
 SCALE = 1024
 ORDER_SCALE = 256
+WINDOWS = torch.tensor([
+    [(r + i*dr)*SIZE + c + i*dc for i in range(5)]
+    for dr, dc in DIRECTIONS for r in range(SIZE) for c in range(SIZE)
+    if 0 <= r + 4*dr < SIZE and 0 <= c + 4*dc < SIZE
+])
+
+
+@lru_cache(maxsize=16)
+def _window_links(batch):
+    """把各盘的点和五连窗口分开编号。反向按点分组，保留原来的窗口顺序。"""
+    offsets = torch.arange(batch)[:, None]
+    cells = (WINDOWS + offsets[:, :, None] * N).reshape(-1, 5)
+    flat = WINDOWS.flatten()
+    windows = flat.argsort(stable=True) // 5
+    counts = flat.bincount(minlength=N)
+    starts = counts.cumsum(0) - counts
+    return cells, (windows + offsets * len(WINDOWS)).flatten(), (starts + offsets * len(flat)).flatten()
 
 
 @cache
@@ -86,20 +103,24 @@ class _WindowPass(nn.Module):
         self.update = nn.Sequential(nn.Linear(64, 32), nn.SiLU())
 
     def forward(self, h, incidence, counts, free):
-        msg = self.message(torch.cat(((incidence @ h) / 5, counts / 4), -1))
-        shared = incidence.T @ (msg * free)
+        sparse = h.device.type == "cpu" and torch.is_inference_mode_enabled()
+        if sparse:
+            cells, windows, starts = _window_links(len(h))
+            pooled = F.embedding_bag(cells, h.flatten(0, 1), mode="sum").view(len(h), -1, h.size(2))
+        else:
+            pooled = incidence @ h
+        msg = self.message(torch.cat((pooled / 5, counts / 4), -1)) * free
+        if sparse:
+            shared = F.embedding_bag(windows, msg.flatten(0, 1), starts, mode="sum").view_as(h)
+        else:
+            shared = incidence.T @ msg
         return h + self.update(torch.cat((h, shared / 5), -1))
 
 
 class _Swift(nn.Module):
     def __init__(self):
         super().__init__()
-        windows = torch.tensor([
-            [(r + i*dr)*SIZE + c + i*dc for i in range(5)]
-            for dr, dc in DIRECTIONS for r in range(SIZE) for c in range(SIZE)
-            if 0 <= r + 4*dr < SIZE and 0 <= c + 4*dc < SIZE
-        ])
-        self.register_buffer("incidence", torch.zeros(len(windows), N).scatter_(1, windows, 1.), persistent=False)
+        self.register_buffer("incidence", torch.zeros(len(WINDOWS), N).scatter_(1, WINDOWS, 1.), persistent=False)
         self.norm = nn.LayerNorm(16)
         self.embed = nn.Sequential(nn.Linear(51, 32), nn.SiLU(), nn.Linear(32, 32), nn.SiLU())
         self.attack = _WindowPass()
@@ -176,19 +197,28 @@ class Forecast(nn.Module):
         white = turns.to(self.lines.device).view(-1, 1) == 2
         return torch.where(white & (cells != 0), 3 - cells, cells)
 
-    def joint(self, board):
+    def cpu_inference(self):
+        # 只在发布权重时合并双方特征和排序分，保持检查点格式不变。
+        table = torch.cat((self.lines, self.lines[self.swap], self.order[:, None]), dim=1)
+        return partial(self.joint, table=table)
+
+    def joint(self, board, *, table=None):
         digits = F.pad(board, (0, 1), value=3)[:, self.neighbors]
         ids = self.ids[(digits * self.places).sum(3, dtype=torch.int32)]
-        pair = torch.stack((ids, self.swap[ids]), -1)
-        axes = self.lines.index_select(0, pair.flatten()).view(len(board), N, 4, 32)
-        active = axes.sum(2).relu()
+        if table is not None:
+            axes = F.embedding_bag(ids.reshape(-1, 4), table, mode="sum").view(len(board), N, 33)
+            active, order = axes[:, :, :32].relu(), axes[:, :, 32]
+        else:
+            pair = torch.stack((ids, self.swap[ids]), -1)
+            axes = self.lines.index_select(0, pair.flatten()).view(len(board), N, 4, 32)
+            active, order = axes.sum(2).relu(), self.order[ids].sum(2)
         occupancy = torch.stack([board == i for i in range(3)], -1)
         pooled = (active.square() * occupancy[:, :, :1]).sum(1)
         raw = self.head(pooled)
         # 整数点积及向零截断与原生排序保持一致。
         dot = ((active * SCALE).int() * self.weight.int()).sum(-1, dtype=torch.int32)
         cross = torch.div(dot, SCALE*SCALE // ORDER_SCALE, rounding_mode="trunc")
-        base = (self.order[ids].sum(2) + cross) / ORDER_SCALE
+        base = (order + cross) / ORDER_SCALE
         delta, spatial = self.tower(active, occupancy)
         policy = (base + delta).masked_fill(board != 0, -1e9)
         return raw + self.correction(occupancy, raw, active, pooled, spatial, policy), policy
