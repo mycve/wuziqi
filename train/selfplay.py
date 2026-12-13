@@ -84,9 +84,35 @@ def update_teacher(teacher: Forecast, value: Forecast, positions: int, capacity:
         old.lerp_(new, rate)
 
 
+class ValueLossMeter:
+    """按原局面数汇总。只在轮末把分项传回 CPU，避免每项同步一次。"""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.keys: tuple[str, ...] = ()
+        self.totals = None
+
+    @torch.no_grad()
+    def add(self, n: int, parts: dict[str, torch.Tensor]) -> None:
+        if not self.keys:
+            self.keys = tuple(parts)
+            self.totals = next(iter(parts.values())).new_zeros(len(parts), dtype=torch.float64)
+        self.totals.add_(torch.stack([parts[k] for k in self.keys]), alpha=n)
+        self.count += n
+
+    def metrics(self, prefix: str = "") -> RoundMetrics:
+        parts = dict(zip(self.keys, (self.totals / self.count).tolist(), strict=True))
+        return {
+            prefix + "value_terminal_loss": parts.pop("full_ce"),
+            prefix + "value_base_terminal_loss": parts.pop("base_ce"),
+            prefix + "value_loss_parts": parts,
+        }
+
+
 def forecast_losses(
     value: Forecast, boards: torch.Tensor, batch: list[Sample], wdl: torch.Tensor,
     visits: torch.Tensor, teacher: Forecast | None = None,
+    meter: ValueLossMeter | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     n = len(batch)
     # 两个同根后继都由对手走，落下的己子在对手视角中编码为 2。
@@ -108,33 +134,49 @@ def forecast_losses(
     full, policy, base = value.joint(boards, return_base=True)
     # 两个估值头共享目标，深搜使用的四线头也直接学习候选分差。
     td = full.new_tensor([s.td if s.td is not None else -1.0 for s in batch])
+    has_td = td >= 0
+    td = td.clamp_min(0)
+    parts = {}
 
-    def objective(logits: torch.Tensor) -> torch.Tensor:
+    def objective(logits: torch.Tensor, name: str, weight: float) -> torch.Tensor:
         terminal = F.cross_entropy(logits[:n], wdl, reduction="none")
         score = outcome_logit(logits)
-        search = F.binary_cross_entropy_with_logits(score[:n], td.clamp_min(0), reduction="none")
-        loss = torch.where(td >= 0, 0.65 * terminal + 0.35 * search, terminal).mean()
-        if not pairs:
-            return loss
-        # 从子局得分翻回父方。只惩罚分差不足，避免压低已经分清的正确着法。
-        opponent = score[n:].sigmoid().view(-1, 2)
-        advantage = opponent[:, 1] - opponent[:, 0]
-        shortfall = (margin - advantage).relu()
-        return loss + 0.25 * shortfall.square().sum() / max(len(pairs), n / 8)
+        search = 0.35 * F.binary_cross_entropy_with_logits(score[:n], td, reduction="none")
+        loss = torch.where(has_td, 0.65 * terminal + search, terminal).mean()
+        if pairs:
+            # 从子局得分翻回父方。只惩罚分差不足，避免压低已经分清的正确着法。
+            opponent = score[n:].sigmoid().view(-1, 2)
+            advantage = opponent[:, 1] - opponent[:, 0]
+            shortfall = (margin - advantage).relu()
+            rank = 0.25 * shortfall.square().sum() / max(len(pairs), n / 8)
+        if meter is not None:
+            with torch.no_grad():
+                # 旧版终局 CE 不加权。分项单独记实际贡献，缺 TD 时该样本全部计入终局。
+                parts[name + "_ce"] = terminal.mean()
+                td_part = torch.where(has_td, search, 0.0).mean()
+                parts[name + "_terminal"] = weight * (loss - td_part)
+                parts[name + "_td"] = weight * td_part
+                parts[name + "_pair"] = weight * rank if pairs else loss.new_zeros(())
+        return weight * (loss + rank if pairs else loss)
 
     move_loss = F.cross_entropy(policy[:n], visits)
-    value_loss = objective(full) + 0.25 * objective(base)
+    value_loss = objective(full, "full", 1.0) + objective(base, "base", 0.25)
     if teacher is not None:
         # 底座和修正头同时更新时，约束最终分布，避免同一个偏差被修正两次。
-        value_loss += 4 * F.kl_div(full.log_softmax(1), prior, reduction="batchmean")
-        value_loss += 0.25 * F.kl_div(base.log_softmax(1), prior, reduction="batchmean")
+        parts["full_kl"] = 4 * F.kl_div(full.log_softmax(1), prior, reduction="batchmean")
+        parts["base_kl"] = 0.25 * F.kl_div(base.log_softmax(1), prior, reduction="batchmean")
+        value_loss += parts["full_kl"]
+        value_loss += parts["base_kl"]
         move_loss += F.kl_div(policy[:n].log_softmax(1), moves, reduction="batchmean")
+    if meter is not None:
+        meter.add(n, parts)
     return move_loss, value_loss
 
 
 def batch_losses(
     policy: torch.nn.Module, value: ValueNetwork | Forecast, batch: list[Sample],
     teacher: Forecast | None = None,
+    meter: ValueLossMeter | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     stones = torch.tensor([sample.stones for sample in batch])
     turns = torch.tensor([sample.to_move for sample in batch])
@@ -144,7 +186,7 @@ def batch_losses(
     features = value.encode(stones, turns)
     device = features.device
     if isinstance(value, Forecast):
-        return forecast_losses(value, features, batch, wdl.to(device), target_policy.to(device), teacher)
+        return forecast_losses(value, features, batch, wdl.to(device), target_policy.to(device), teacher, meter)
     logits = policy(policy_planes(stones, turns).to(device))
     value_loss = F.cross_entropy(value(features), wdl.to(device))
     move_loss = F.cross_entropy(
@@ -160,8 +202,9 @@ def train_batch(
     value_optimizer: torch.optim.Optimizer,
     batch: list[Sample],
     teacher: Forecast | None = None,
+    meter: ValueLossMeter | None = None,
 ) -> tuple[float, float]:
-    move_loss, value_loss = batch_losses(policy, value, batch, teacher)
+    move_loss, value_loss = batch_losses(policy, value, batch, teacher, meter)
     policy_optimizer.zero_grad()
     value_optimizer.zero_grad()
     (move_loss + value_loss).backward()
@@ -176,13 +219,14 @@ def train_batch(
 @torch.inference_mode()
 def validate(
     policy: torch.nn.Module, value: ValueNetwork | Forecast, samples: list[Sample], batch_size: int,
+    meter: ValueLossMeter | None = None,
 ) -> tuple[float, float]:
     policy.eval()
     value.eval()
     move_sum = value_sum = 0.0
     for index in range(0, len(samples), batch_size):
         batch = samples[index : index + batch_size]
-        move, wdl = batch_losses(policy, value, batch)
+        move, wdl = batch_losses(policy, value, batch, meter=meter)
         move_sum += move.item() * len(batch)
         value_sum += wdl.item() * len(batch)
     return move_sum / len(samples), value_sum / len(samples)
@@ -406,6 +450,10 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             teacher.load_state_dict(states["teacher"])
 
     previous_learning_rate = completed[-1][2].get("learning_rate") if completed else None
+    terminal_history = deque(
+        (m["value_terminal_loss"] for _, _, m in completed if "value_terminal_loss" in m),
+        maxlen=10,
+    )
 
     with Rules(rules_lib, coordinator_slots, expected_sha256=rules_sha256) as rules, ExitStack() as stack:
         print(f"本次训练进程规则库 {rules_lib} | SHA256 {rules_sha256}", flush=True)
@@ -525,6 +573,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             policy.train()
             value.train()
             losses = []
+            meter = ValueLossMeter() if lite else None
             td_samples = pair_samples = 0
             steps = config.steps_for_positions(new_positions)
             if config.training_sample_ratio is not None:
@@ -537,7 +586,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 if lite:
                     td_samples += sum(s.td is not None for s in batch)
                     pair_samples += sum(s.pair is not None for s in batch)
-                losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch, teacher))
+                losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch, teacher, meter))
             if not losses:
                 break
             if teacher is not None:
@@ -592,8 +641,12 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 "training_loss_best_round": progress.best_round,
                 "training_loss_stale_rounds": progress.stale_rounds,
             }
-            if lite:
+            if meter is not None:
+                metrics.update(meter.metrics())
+                terminal_history.append(metrics["value_terminal_loss"])
                 metrics.update(
+                    value_terminal_loss_avg=mean(terminal_history),
+                    value_terminal_loss_avg_rounds=len(terminal_history),
                     value_target=VALUE_TARGET,
                     teacher_half_life_positions=config.replay_capacity,
                     base_learning_rate=learning_rate * BASE_RATE_SCALE,
@@ -602,7 +655,10 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             if pipeline is not None:
                 metrics["selfplay_during_update_games"] = pipeline.games_received() - games_before_update
             if held_out:
-                val_policy, val_value = validate(policy, value, held_out, config.batch_size)
+                val_meter = ValueLossMeter() if lite else None
+                val_policy, val_value = validate(policy, value, held_out, config.batch_size, val_meter)
+                if val_meter is not None:
+                    metrics.update(val_meter.metrics("validation_"))
                 validation_loss = val_policy + val_value
                 if not isfinite(validation_loss):
                     raise RuntimeError(f"non-finite validation loss: {validation_loss}")
@@ -642,8 +698,28 @@ def print_round_limit(latest_round: int) -> None:
 def print_round_summary(output: Path, metrics: RoundMetrics) -> None:
     budget_elapsed = metrics.get("budget_elapsed_seconds")
     status = []
+    if "value_loss_parts" in metrics:
+        rounds = metrics["value_terminal_loss_avg_rounds"]
+        trend = f" · 近 {rounds} 轮均值 {metrics['value_terminal_loss_avg']:.5f}" if rounds > 1 else ""
+        status.append(
+            f"  原终局 loss {metrics['value_terminal_loss']:.5f}{trend}"
+            f" | 四线头终局 {metrics['value_base_terminal_loss']:.5f}\n"
+        )
+        parts = metrics["value_loss_parts"]
+        for key, label in (("full", "完整头"), ("base", "四线头")):
+            status.append(
+                f"  Value {label}加权 | 终局 {parts[key + '_terminal']:.5f} · TD {parts[key + '_td']:.5f}"
+                f" · 排序 {parts[key + '_pair']:.5f} · EMA {parts[key + '_kl']:.5f}\n"
+            )
     if "validation_loss" in metrics:
-        status.append(f"  验证 loss {metrics['validation_loss']:.4f}\n")
+        validation = f"  验证 loss {metrics['validation_loss']:.4f}"
+        if "validation_value_terminal_loss" in metrics:
+            validation += (
+                f" | 固定 {metrics['validation_positions']:,} 局面"
+                f" · 原终局 {metrics['validation_value_terminal_loss']:.5f}"
+                f" · 四线头终局 {metrics['validation_value_base_terminal_loss']:.5f}"
+            )
+        status.append(validation + "\n")
     if metrics.get("continuous_selfplay"):
         status.append(
             f"  参数更新期间新完成 {metrics['selfplay_during_update_games']:,} 局 | "

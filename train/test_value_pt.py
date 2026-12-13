@@ -12,11 +12,56 @@ from .forecast import Forecast, SCALE
 from .policy import PolicyNetwork
 from .replay import Sample
 from .rules import CELL_COUNT, DRAW, RulePath, rules_library
-from .selfplay import forecast_losses, outcome_logit, save_round, update_teacher
+from .selfplay import ValueLossMeter, forecast_losses, outcome_logit, save_round, update_teacher, validate
 from .value import ValueNetwork, load_value
 
 
 class ValueCheckpointTests(unittest.TestCase):
+    def test_value_breakdown_preserves_unweighted_terminal_loss_and_sums_to_objective(self) -> None:
+        value, teacher = Mock(spec=Forecast), Mock(spec=Forecast)
+        boards = torch.zeros(2, CELL_COUNT, dtype=torch.uint8)
+        batch = [Sample((), 1, (), DRAW, 0.8, (0, 1, 0.2)), Sample((), 2, (), 0)]
+        wdl = torch.tensor([s.wdl for s in batch])
+        full = torch.tensor([[0., 1., 0.], [-1., 0., 2.], [0., 0., 0.], [0., 0., 0.]], requires_grad=True)
+        base = torch.zeros_like(full)
+        policy = torch.zeros(4, CELL_COUNT)
+        value.joint.return_value = full, policy, base
+        teacher.joint.return_value = full.detach() + torch.tensor([1., 0., 0.]), policy
+        meter = ValueLossMeter()
+        _, loss = forecast_losses(value, boards, batch, wdl, policy[:2].softmax(1), teacher, meter)
+        metrics = meter.metrics()
+        parts = metrics["value_loss_parts"]
+        ce = torch.nn.functional.cross_entropy(full[:2], wdl, reduction="none")
+        self.assertAlmostEqual(metrics["value_terminal_loss"], ce.mean().item())
+        self.assertAlmostEqual(metrics["value_base_terminal_loss"], torch.log(torch.tensor(3.)).item())
+        self.assertAlmostEqual(parts["full_terminal"], ((0.65 * ce[0] + ce[1]) / 2).item(), places=6)
+        self.assertAlmostEqual(parts["full_td"], 0.35 * torch.log(torch.tensor(2.)).item() / 2)
+        self.assertAlmostEqual(parts["full_pair"], 0.25 * 0.2**2)
+        self.assertAlmostEqual(parts["base_pair"], 0.25 * parts["full_pair"])
+        self.assertGreater(parts["full_kl"], 0)
+        self.assertGreater(parts["base_kl"], 0)
+        self.assertAlmostEqual(sum(parts.values()), loss.item(), places=6)
+        self.assertFalse(meter.totals.requires_grad)
+
+    def test_validation_breakdown_weights_short_last_batch_and_omits_teacher(self) -> None:
+        value = Mock(spec=Forecast)
+        value.encode.side_effect = lambda stones, turns: stones
+        logits = torch.tensor([[1., 0., -1.]])
+        value.joint.side_effect = lambda boards, **_: (
+            logits.expand(len(boards), 3), torch.zeros(len(boards), CELL_COUNT), logits.expand(len(boards), 3),
+        )
+        batch = [Sample((0,) * CELL_COUNT, 1, (1,) * CELL_COUNT, wdl) for wdl in (0, 0, 2)]
+        meter = ValueLossMeter()
+        _, loss = validate(Mock(), value, batch, 2, meter)
+        metrics = meter.metrics("validation_")
+        parts = metrics["validation_value_loss_parts"]
+        expected = torch.nn.functional.cross_entropy(logits.expand(3, 3), torch.tensor([0, 0, 2]))
+        self.assertAlmostEqual(metrics["validation_value_terminal_loss"], expected.item(), places=6)
+        self.assertEqual(parts["full_td"], 0)
+        self.assertEqual(parts["full_pair"], 0)
+        self.assertNotIn("full_kl", parts)
+        self.assertAlmostEqual(sum(parts.values()), loss, places=6)
+
     def test_both_value_heads_learn_white_defence_from_opponent_children(self) -> None:
         boards = torch.zeros(1, CELL_COUNT, dtype=torch.uint8)
         boards[0, :3] = torch.tensor([2, 1, 2])

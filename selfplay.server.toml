@@ -14,7 +14,8 @@ replay_capacity = 300_000
 # 每轮训练抽样数按新增局面计算，向上取整到完整批次。
 training_sample_ratio = 0.75
 batch_size = 256
-validation_games = 0
+# 首次生成后固定复用，不写入训练经验池。
+validation_games = 128
 
 [exploration]
 # 落子温度和根先验温度共用按 19×19 换算的半衰期。
