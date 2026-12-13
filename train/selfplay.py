@@ -38,7 +38,7 @@ MIN_LEARNING_RATE = 0.00005
 LEARNING_RATE_DECAY = 0.5 ** (1 / 100)
 LITE_WEIGHTS = Path(__file__).resolve().parents[1] / "models" / "value14-lite.pt"
 BASE_RATE_SCALE = 0.35
-VALUE_TARGET = "wdl_td_lambda_pair_both_heads"
+VALUE_TARGET = "wdl_td_lambda_pair_ema"
 
 
 class TrainingPlateau:
@@ -76,7 +76,18 @@ def outcome_logit(wdl: torch.Tensor) -> torch.Tensor:
     return torch.logaddexp(win, half_draw) - torch.logaddexp(loss, half_draw)
 
 
-def forecast_losses(value: Forecast, boards: torch.Tensor, batch: list[Sample], wdl: torch.Tensor):
+@torch.no_grad()
+def update_teacher(teacher: Forecast, value: Forecast, positions: int, capacity: int) -> None:
+    # 以经验池换新一遍为半衰期，改变每轮局数不改变历史权重的衰减速度。
+    rate = 1 - 0.5 ** (positions / capacity)
+    for old, new in zip(teacher.parameters(), value.parameters(), strict=True):
+        old.lerp_(new, rate)
+
+
+def forecast_losses(
+    value: Forecast, boards: torch.Tensor, batch: list[Sample], wdl: torch.Tensor,
+    visits: torch.Tensor, teacher: Forecast | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     n = len(batch)
     # 两个同根后继都由对手走，落下的己子在对手视角中编码为 2。
     pairs = [(i, *sample.pair) for i, sample in enumerate(batch) if sample.pair is not None]
@@ -88,6 +99,12 @@ def forecast_losses(value: Forecast, boards: torch.Tensor, batch: list[Sample], 
         children = torch.where(parents == 0, 0, 3 - parents).repeat_interleave(2, dim=0)
         boards = torch.cat((boards, children.scatter_(1, moves, 2)))
         margin = torch.tensor(gaps, device=boards.device).clamp_max(0.35)
+    if teacher is not None:
+        # 在学生前向前释放教师的中间结果。候选后继也使用同一套走方视角。
+        with torch.no_grad():
+            prior, moves = teacher.joint(boards)
+            prior = prior.softmax(1)
+            moves = moves[:n].softmax(1)
     full, policy, base = value.joint(boards, return_base=True)
     # 两个估值头共享目标，深搜使用的四线头也直接学习候选分差。
     td = full.new_tensor([s.td if s.td is not None else -1.0 for s in batch])
@@ -105,27 +122,33 @@ def forecast_losses(value: Forecast, boards: torch.Tensor, batch: list[Sample], 
         shortfall = (margin - advantage).relu()
         return loss + 0.25 * shortfall.square().sum() / max(len(pairs), n / 8)
 
-    return policy[:n], objective(full) + 0.25 * objective(base)
+    move_loss = F.cross_entropy(policy[:n], visits)
+    value_loss = objective(full) + 0.25 * objective(base)
+    if teacher is not None:
+        # 底座和修正头同时更新时，约束最终分布，避免同一个偏差被修正两次。
+        value_loss += 4 * F.kl_div(full.log_softmax(1), prior, reduction="batchmean")
+        value_loss += 0.25 * F.kl_div(base.log_softmax(1), prior, reduction="batchmean")
+        move_loss += F.kl_div(policy[:n].log_softmax(1), moves, reduction="batchmean")
+    return move_loss, value_loss
 
 
 def batch_losses(
     policy: torch.nn.Module, value: ValueNetwork | Forecast, batch: list[Sample],
+    teacher: Forecast | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     stones = torch.tensor([sample.stones for sample in batch])
     turns = torch.tensor([sample.to_move for sample in batch])
-    legal = stones == 0
     visits = torch.tensor([s.visits for s in batch], dtype=torch.float32)
     target_policy = visits / visits.sum(dim=1, keepdim=True)
     wdl = torch.tensor([s.wdl for s in batch])
     features = value.encode(stones, turns)
     device = features.device
     if isinstance(value, Forecast):
-        logits, value_loss = forecast_losses(value, features, batch, wdl.to(device))
-    else:
-        logits = policy(policy_planes(stones, turns).to(device))
-        value_loss = F.cross_entropy(value(features), wdl.to(device))
+        return forecast_losses(value, features, batch, wdl.to(device), target_policy.to(device), teacher)
+    logits = policy(policy_planes(stones, turns).to(device))
+    value_loss = F.cross_entropy(value(features), wdl.to(device))
     move_loss = F.cross_entropy(
-        logits.masked_fill(~legal.to(device), torch.finfo(logits.dtype).min), target_policy.to(device),
+        logits.masked_fill((stones != 0).to(device), torch.finfo(logits.dtype).min), target_policy.to(device),
     )
     return move_loss, value_loss
 
@@ -136,8 +159,9 @@ def train_batch(
     policy_optimizer: torch.optim.Optimizer,
     value_optimizer: torch.optim.Optimizer,
     batch: list[Sample],
+    teacher: Forecast | None = None,
 ) -> tuple[float, float]:
-    move_loss, value_loss = batch_losses(policy, value, batch)
+    move_loss, value_loss = batch_losses(policy, value, batch, teacher)
     policy_optimizer.zero_grad()
     value_optimizer.zero_grad()
     (move_loss + value_loss).backward()
@@ -216,6 +240,8 @@ def save_round(
     policy_optimizer: torch.optim.Optimizer,
     value_optimizer: torch.optim.Optimizer,
     budget: tuple[float, float] | None = None,
+    *,
+    teacher: Forecast | None = None,
 ) -> bool:
     with TemporaryDirectory(dir=output.parent) as temporary:
         stage = Path(temporary) / "round"
@@ -229,10 +255,10 @@ def save_round(
         if policy_weights:
             torch.save(policy_weights, stage / "policy.pt")
         torch.save(value_weights, stage / "value.pt")
-        torch.save(
-            {"policy": policy_optimizer.state_dict(), "value": value_optimizer.state_dict()},
-            stage / "optimizers.pt",
-        )
+        states = {"policy": policy_optimizer.state_dict(), "value": value_optimizer.state_dict()}
+        if teacher is not None:
+            states["teacher"] = teacher.state_dict()
+        torch.save(states, stage / "optimizers.pt")
         if budget is not None:
             started, deadline = budget
             metrics["budget_elapsed_seconds"] = perf_counter() - started
@@ -373,6 +399,11 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         })
     if states and len(states["value"]["param_groups"]) > 1:
         value_optimizer.load_state_dict(states["value"])
+    teacher = None
+    if isinstance(value, Forecast):
+        teacher = deepcopy(value).eval().requires_grad_(False)
+        if states and "teacher" in states:
+            teacher.load_state_dict(states["teacher"])
 
     previous_learning_rate = completed[-1][2].get("learning_rate") if completed else None
 
@@ -506,9 +537,11 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 if lite:
                     td_samples += sum(s.td is not None for s in batch)
                     pair_samples += sum(s.pair is not None for s in batch)
-                losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch))
+                losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch, teacher))
             if not losses:
                 break
+            if teacher is not None:
+                update_teacher(teacher, value, new_positions, config.replay_capacity)
             if config.training_device == "cuda":
                 torch.cuda.synchronize()
             optimizer_seconds = perf_counter() - updates_started
@@ -562,6 +595,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             if lite:
                 metrics.update(
                     value_target=VALUE_TARGET,
+                    teacher_half_life_positions=config.replay_capacity,
                     base_learning_rate=learning_rate * BASE_RATE_SCALE,
                     td_samples=td_samples, pair_samples=pair_samples,
                 )
@@ -580,7 +614,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 )
             output = config.output / f"round-{index:03d}"
             budget = (budget_start, deadline) if deadline is not None else None
-            if not save_round(output, records, metrics, policy, value, policy_optimizer, value_optimizer, budget):
+            if not save_round(output, records, metrics, policy, value, policy_optimizer, value_optimizer,
+                              budget, teacher=teacher):
                 break
             if pipeline is not None:
                 assert published is not None

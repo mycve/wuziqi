@@ -1,4 +1,5 @@
 import ctypes as c
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ from .forecast import Forecast, SCALE
 from .policy import PolicyNetwork
 from .replay import Sample
 from .rules import CELL_COUNT, DRAW, RulePath, rules_library
-from .selfplay import forecast_losses, outcome_logit, save_round
+from .selfplay import forecast_losses, outcome_logit, save_round, update_teacher
 from .value import ValueNetwork, load_value
 
 
@@ -24,7 +25,8 @@ class ValueCheckpointTests(unittest.TestCase):
         full = torch.zeros(3, 3, requires_grad=True)
         base = torch.zeros_like(full, requires_grad=True)
         value.joint.return_value = full, torch.zeros(3, CELL_COUNT), base
-        _, loss = forecast_losses(value, boards, batch, torch.tensor([DRAW]))
+        visits = torch.full((1, CELL_COUNT), 1 / CELL_COUNT)
+        _, loss = forecast_losses(value, boards, batch, torch.tensor([DRAW]), visits)
         children = value.joint.call_args.args[0][1:, :5]
         self.assertEqual(children.tolist(), [[1, 2, 1, 2, 0], [1, 2, 1, 0, 2]])
         loss.backward()
@@ -35,6 +37,56 @@ class ValueCheckpointTests(unittest.TestCase):
             self.assertLess(grad[2, 0], 0)
         wdl = torch.tensor([[1., 2., 3.], [-1., 0., 2.]])
         torch.testing.assert_close(outcome_logit(wdl).sigmoid(), wdl.softmax(1) @ torch.tensor([1., .5, 0.]))
+
+    def test_teacher_preserves_parent_and_candidate_distributions_without_gradients(self) -> None:
+        value, teacher = Mock(spec=Forecast), Mock(spec=Forecast)
+        boards = torch.zeros(1, CELL_COUNT, dtype=torch.uint8)
+        batch = [Sample((), 1, (), DRAW, 0.5, (0, 1, 0.2))]
+        visits = torch.full((1, CELL_COUNT), 1 / CELL_COUNT)
+        wdl = torch.tensor([DRAW])
+        full = torch.zeros(3, 3, requires_grad=True)
+        base = torch.zeros_like(full, requires_grad=True)
+        policy = torch.zeros(3, CELL_COUNT, requires_grad=True)
+        value.joint.return_value = full, policy, base
+        old = torch.tensor([[0., 0., 0.], [0., 0., 2.], [2., 0., 0.]], requires_grad=True)
+        prior = torch.zeros_like(policy)
+        prior[0, 0] = 2
+        teacher.joint.return_value = old, prior.requires_grad_()
+        control = forecast_losses(value, boards, batch, wdl, visits)
+        current = forecast_losses(value, boards, batch, wdl, visits, teacher)
+        penalty = sum(current) - sum(control)
+        self.assertGreater(penalty.item(), 0)
+        penalty.backward()
+        self.assertIsNone(old.grad)
+        self.assertIsNone(prior.grad)
+        self.assertLess(policy.grad[0, 0], 0)
+        for logits in (full, base):
+            self.assertLess(logits.grad[1, 2], 0)
+            self.assertLess(logits.grad[2, 0], 0)
+            torch.testing.assert_close(logits.grad[0], torch.zeros(3), atol=1e-6, rtol=0)
+
+    def test_teacher_decay_follows_positions_and_only_optimizer_checkpoint_keeps_it(self) -> None:
+        value = Forecast()
+        teacher = deepcopy(value).eval().requires_grad_(False)
+        with torch.no_grad():
+            value.lines.fill_(1)
+        update_teacher(teacher, value, 3, 10)
+        update_teacher(teacher, value, 7, 10)
+        torch.testing.assert_close(teacher.lines, torch.full_like(value.lines, 0.5))
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "round-001"
+            self.assertTrue(save_round(
+                output, [], {}, value.tower, value,
+                torch.optim.AdamW(value.tower.parameters()), torch.optim.AdamW(value.correction.parameters()),
+                teacher=teacher,
+            ))
+            saved = torch.load(output / "optimizers.pt", weights_only=True)
+            restored = Forecast()
+            restored.load_state_dict(saved["teacher"])
+            torch.testing.assert_close(restored.lines, teacher.lines)
+            weights = torch.load(output / "value.pt", weights_only=True)
+            self.assertEqual(weights.keys(), value.state_dict().keys())
+            torch.testing.assert_close(weights["lines"], value.lines)
 
     def test_forecast_quantizes_without_discarding_small_updates(self) -> None:
         model = Forecast()
