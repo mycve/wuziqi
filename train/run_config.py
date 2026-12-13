@@ -91,6 +91,7 @@ class RunConfig:
     max_rounds: int | None = None
     early_stop_start_round: int = 1
     policy: str = "cnn32"
+    initial_weights: Path | None = None
     max_training_seconds: int | None = None
     training_device: str = "cpu"
     cuda_memory_limit_mb: int | None = None
@@ -133,15 +134,18 @@ class RunConfig:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{key} must be a nonempty path")
             data[key] = (path.resolve().parent / value).resolve()
-        if "opening_pool" in data:
-            value = data["opening_pool"]
-            if not isinstance(value, str) or not value:
-                raise ValueError("opening_pool must be a nonempty path")
-            data["opening_pool"] = (path.resolve().parent / value).resolve()
+        for key in ("opening_pool", "initial_weights"):
+            if key in data:
+                value = data[key]
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"{key} must be a nonempty path")
+                data[key] = (path.resolve().parent / value).resolve()
 
         config = cls(**data)
         if config.policy not in ("cnn32", "lite"):
             raise ValueError("policy must be 'cnn32' or 'lite'")
+        if config.initial_weights is not None and config.policy != "lite":
+            raise ValueError("initial_weights requires a joint lite model")
         if config.training_device not in ("cpu", "cuda"):
             raise ValueError('training_device must be "cpu" or "cuda"')
         if config.cuda_memory_limit_mb is not None and (

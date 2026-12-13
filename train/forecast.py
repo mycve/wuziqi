@@ -1,4 +1,4 @@
-"""Value14 Swift 与 Lite Policy 共享冻结的四线码表和走方视角。"""
+"""Value14 Swift 与 Lite Policy 共享量化四线码表和走方视角。"""
 from functools import cache, lru_cache, partial
 from pathlib import Path
 
@@ -46,7 +46,7 @@ def _dictionary():
 
 
 def _compile_lines(value):
-    """仅转换原始权重时运行一次编码器，保留原始整数舍入。"""
+    """仅转换原始权重时运行一次编码器，保留量化前的码表。"""
     digits = _dictionary()[2]
     windows = digits.unfold(1, 4, 1)
     features = [F.one_hot(digits, 4).flatten(1).float()]
@@ -60,8 +60,7 @@ def _compile_lines(value):
     x = F.linear(torch.cat(features, 1), value.pop("encoder.0.weight"), value.pop("encoder.0.bias"))
     x = F.linear(F.silu(x), value.pop("encoder.2.weight"))
     active = ((digits == 1) | (digits == 2)).any(1, keepdim=True)
-    rows = (x + value.pop("detail") + F.pad(prior.float(), (0, 12)) * .45) * active + value.pop("offset")
-    return (rows * SCALE).clamp(-4095, 4095).round() / SCALE
+    return (x + value.pop("detail") + F.pad(prior.float(), (0, 12)) * .45) * active + value.pop("offset")
 
 
 class _SymmetricConv(nn.Module):
@@ -154,7 +153,7 @@ class _Swift(nn.Module):
 
 
 class Forecast(nn.Module):
-    """四线底座和原排序表固定，只训练 Lite 空间塔与 Swift 估值修正头。"""
+    """估值更新四线底座、读出和 Swift 修正头，策略沿用固定排序表并训练 Lite 塔。"""
 
     def __init__(self):
         super().__init__()
@@ -168,10 +167,10 @@ class Forecast(nn.Module):
         self.register_buffer("places", 4 ** torch.arange(8, dtype=torch.int32), persistent=False)
         self.register_buffer("ids", ids, persistent=False)
         self.register_buffer("swap", swap, persistent=False)
-        self.register_buffer("lines", torch.zeros(len(swap), 16))
+        self.lines = nn.Parameter(torch.zeros(len(swap), 16))
         self.register_buffer("order", torch.zeros(len(swap)))
         self.register_buffer("weight", torch.zeros(32))
-        self.head = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 3)).requires_grad_(False)
+        self.head = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 3))
         self.tower = _Lite()
         self.correction = _Swift()
 
@@ -197,12 +196,19 @@ class Forecast(nn.Module):
         white = turns.to(self.lines.device).view(-1, 1) == 2
         return torch.where(white & (cells != 0), 3 - cells, cells)
 
+    def _quantized_lines(self):
+        # 码表保存浮点主权重，累积不足一格的更新。前向与部署相同，反向直通舍入。
+        scaled = (self.lines * SCALE).clamp(-4095, 4095)
+        return (scaled + (scaled.round() - scaled).detach()) / SCALE
+
+    @torch.no_grad()
     def cpu_inference(self):
         # 只在发布权重时合并双方特征和排序分，保持检查点格式不变。
-        table = torch.cat((self.lines, self.lines[self.swap], self.order[:, None]), dim=1)
+        lines = self._quantized_lines()
+        table = torch.cat((lines, lines[self.swap], self.order[:, None]), dim=1)
         return partial(self.joint, table=table)
 
-    def joint(self, board, *, table=None):
+    def joint(self, board, *, table=None, return_base=False):
         digits = F.pad(board, (0, 1), value=3)[:, self.neighbors]
         ids = self.ids[(digits * self.places).sum(3, dtype=torch.int32)]
         if table is not None:
@@ -210,18 +216,20 @@ class Forecast(nn.Module):
             active, order = axes[:, :, :32].relu(), axes[:, :, 32]
         else:
             pair = torch.stack((ids, self.swap[ids]), -1)
-            axes = self.lines.index_select(0, pair.flatten()).view(len(board), N, 4, 32)
+            axes = self._quantized_lines().index_select(0, pair.flatten()).view(len(board), N, 4, 32)
             active, order = axes.sum(2).relu(), self.order[ids].sum(2)
         occupancy = torch.stack([board == i for i in range(3)], -1)
         pooled = (active.square() * occupancy[:, :, :1]).sum(1)
         raw = self.head(pooled)
-        # 整数点积及向零截断与原生排序保持一致。
-        dot = ((active * SCALE).int() * self.weight.int()).sum(-1, dtype=torch.int32)
+        # 排序只读取底座，策略梯度不回写码表。整数点积向零截断与原生排序一致。
+        policy_features = active.detach()
+        dot = ((policy_features * SCALE).int() * self.weight.int()).sum(-1, dtype=torch.int32)
         cross = torch.div(dot, SCALE*SCALE // ORDER_SCALE, rounding_mode="trunc")
         base = (order + cross) / ORDER_SCALE
-        delta, spatial = self.tower(active, occupancy)
+        delta, spatial = self.tower(policy_features, occupancy)
         policy = (base + delta).masked_fill(board != 0, -1e9)
-        return raw + self.correction(occupancy, raw, active, pooled, spatial, policy), policy
+        wdl = raw + self.correction(occupancy, raw, active, pooled, spatial, policy)
+        return (wdl, policy, raw) if return_base else (wdl, policy)
 
     def forward(self, board):
         return self.joint(board)[0]

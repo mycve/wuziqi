@@ -8,7 +8,7 @@ import torch
 
 from .forecast import Forecast
 from .policy import policy_planes
-from .rules import CELL_COUNT, SIZE, Position, Rules, SearchParameters
+from .rules import CELL_COUNT, SIZE, Position, RootTarget, Rules, SearchParameters
 from .run_config import Exploration
 from .value import ValueNetwork, batch_value_features
 
@@ -175,3 +175,12 @@ class Mcts:
                 counts = tuple(target)
             decisions.append((move, counts))
         return decisions
+
+    def training_search(
+        self, games: list[SearchRoot], simulations: int,
+    ) -> list[tuple[int, tuple[int, ...], RootTarget]]:
+        decisions = self.search(games, simulations)
+        if not decisions:
+            return []
+        targets = self.rules.search_targets(len(games))
+        return [(move, counts, target) for (move, counts), target in zip(decisions, targets, strict=True)]

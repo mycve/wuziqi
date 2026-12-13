@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from hashlib import file_digest
 import json
-from math import isfinite
+from math import isfinite, log
 from multiprocessing import get_context
 from pathlib import Path
 from random import Random
@@ -37,6 +37,8 @@ LEARNING_RATE = 0.0005
 MIN_LEARNING_RATE = 0.00005
 LEARNING_RATE_DECAY = 0.5 ** (1 / 100)
 LITE_WEIGHTS = Path(__file__).resolve().parents[1] / "models" / "value14-lite.pt"
+BASE_RATE_SCALE = 0.35
+VALUE_TARGET = "wdl_td_lambda_pair_both_heads"
 
 
 class TrainingPlateau:
@@ -67,6 +69,45 @@ class TrainingPlateau:
             self.stale_rounds += 1
 
 
+def outcome_logit(wdl: torch.Tensor) -> torch.Tensor:
+    """和棋各计半分，直接由三个 logits 计算得分率的对数几率。"""
+    win, draw, loss = wdl.unbind(-1)
+    half_draw = draw - log(2)
+    return torch.logaddexp(win, half_draw) - torch.logaddexp(loss, half_draw)
+
+
+def forecast_losses(value: Forecast, boards: torch.Tensor, batch: list[Sample], wdl: torch.Tensor):
+    n = len(batch)
+    # 两个同根后继都由对手走，落下的己子在对手视角中编码为 2。
+    pairs = [(i, *sample.pair) for i, sample in enumerate(batch) if sample.pair is not None]
+    if pairs:
+        rows, good, bad, gaps = zip(*pairs)
+        idx = torch.tensor(rows, device=boards.device)
+        moves = torch.tensor([good, bad], device=boards.device).T.reshape(-1, 1)
+        parents = boards.index_select(0, idx)
+        children = torch.where(parents == 0, 0, 3 - parents).repeat_interleave(2, dim=0)
+        boards = torch.cat((boards, children.scatter_(1, moves, 2)))
+        margin = torch.tensor(gaps, device=boards.device).clamp_max(0.35)
+    full, policy, base = value.joint(boards, return_base=True)
+    # 两个估值头共享目标，深搜使用的四线头也直接学习候选分差。
+    td = full.new_tensor([s.td if s.td is not None else -1.0 for s in batch])
+
+    def objective(logits: torch.Tensor) -> torch.Tensor:
+        terminal = F.cross_entropy(logits[:n], wdl, reduction="none")
+        score = outcome_logit(logits)
+        search = F.binary_cross_entropy_with_logits(score[:n], td.clamp_min(0), reduction="none")
+        loss = torch.where(td >= 0, 0.65 * terminal + 0.35 * search, terminal).mean()
+        if not pairs:
+            return loss
+        # 从子局得分翻回父方。只惩罚分差不足，避免压低已经分清的正确着法。
+        opponent = score[n:].sigmoid().view(-1, 2)
+        advantage = opponent[:, 1] - opponent[:, 0]
+        shortfall = (margin - advantage).relu()
+        return loss + 0.25 * shortfall.square().sum() / max(len(pairs), n / 8)
+
+    return policy[:n], objective(full) + 0.25 * objective(base)
+
+
 def batch_losses(
     policy: torch.nn.Module, value: ValueNetwork | Forecast, batch: list[Sample],
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -79,14 +120,13 @@ def batch_losses(
     features = value.encode(stones, turns)
     device = features.device
     if isinstance(value, Forecast):
-        wdl_logits, logits = value.joint(features)
+        logits, value_loss = forecast_losses(value, features, batch, wdl.to(device))
     else:
         logits = policy(policy_planes(stones, turns).to(device))
-        wdl_logits = value(features)
+        value_loss = F.cross_entropy(value(features), wdl.to(device))
     move_loss = F.cross_entropy(
         logits.masked_fill(~legal.to(device), torch.finfo(logits.dtype).min), target_policy.to(device),
     )
-    value_loss = F.cross_entropy(wdl_logits, wdl.to(device))
     return move_loss, value_loss
 
 
@@ -234,6 +274,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         parser.error("max_training_seconds cannot consume pending batches from continuous self-play")
     progress = TrainingPlateau(config.early_stop)
     for index, _, metrics in completed:
+        if config.policy == "lite" and metrics.get("value_target") != VALUE_TARGET:
+            continue
         if index >= config.early_stop_start_round and metrics.get("policy_kind", "cnn") == config.policy:
             progress.observe(index, metrics["policy_loss"] + metrics["value_loss"])
     opening_pool = []
@@ -270,7 +312,7 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
     torch.manual_seed(config.seed)
     lite = config.policy == "lite"
     if completed or lite:
-        policy, value = load_networks(completed[-1][1] if completed else LITE_WEIGHTS)
+        policy, value = load_networks(completed[-1][1] if completed else config.initial_weights or LITE_WEIGHTS)
         if isinstance(value, Forecast) != lite:
             parser.error("训练网络与已有检查点不一致，请为新网络指定独立的 output 目录")
     else:
@@ -294,6 +336,8 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
         print(f"CUDA 参数更新 | {torch.cuda.get_device_name()}", flush=True)
     # Lite 塔也被 Value14 用于预测两步应手，同一组参数只能由一个优化器更新。
     initial_rate = 0.0003 if lite else LEARNING_RATE
+    if config.initial_weights is not None:
+        initial_rate = MIN_LEARNING_RATE
     policy_scale = 0.4 if lite else 1.0
     value_head = value.correction if isinstance(value, Forecast) else value
     policy_optimizer = torch.optim.AdamW(policy.parameters(), lr=initial_rate * policy_scale)
@@ -309,15 +353,26 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
     for path in reversed(replay_paths):
         replay.extend(read_samples(path))
     previous_round = 0
+    states = None
     if completed:
         previous_round, checkpoint, _ = completed[-1]
         optimizer_file = checkpoint / "optimizers.pt"
         if optimizer_file.is_file():
             states = torch.load(optimizer_file, map_location="cpu", weights_only=True)
             policy_optimizer.load_state_dict(states["policy"])
-            value_optimizer.load_state_dict(states["value"])
         else:
             print(f"{checkpoint}: optimizer state unavailable; initializing optimizers", flush=True)
+    # 冻结版的优化器只有修正头一组，先恢复其动量，再注册首次解冻的参数。
+    if states and len(states["value"]["param_groups"]) == 1:
+        value_optimizer.load_state_dict(states["value"])
+    if isinstance(value, Forecast):
+        value_optimizer.add_param_group({
+            "params": [value.lines, *value.head.parameters()],
+            "lr": initial_rate * BASE_RATE_SCALE,
+            "weight_decay": 0.0,
+        })
+    if states and len(states["value"]["param_groups"]) > 1:
+        value_optimizer.load_state_dict(states["value"])
 
     previous_learning_rate = completed[-1][2].get("learning_rate") if completed else None
 
@@ -434,9 +489,12 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
             )
             policy_optimizer.param_groups[0]["lr"] = learning_rate * policy_scale
             value_optimizer.param_groups[0]["lr"] = learning_rate
+            if lite:
+                value_optimizer.param_groups[1]["lr"] = learning_rate * BASE_RATE_SCALE
             policy.train()
             value.train()
             losses = []
+            td_samples = pair_samples = 0
             steps = config.steps_for_positions(new_positions)
             if config.training_sample_ratio is not None:
                 print(f"收到 {game_stats['games']:,} 局 · 新增 {new_positions:,} 个局面 | "
@@ -445,6 +503,9 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 if deadline is not None and perf_counter() >= deadline - 1:
                     break
                 batch = replay.sample_batch(rng, config.batch_size)
+                if lite:
+                    td_samples += sum(s.td is not None for s in batch)
+                    pair_samples += sum(s.pair is not None for s in batch)
                 losses.append(train_batch(policy, value, policy_optimizer, value_optimizer, batch))
             if not losses:
                 break
@@ -498,6 +559,12 @@ def run(config: RunConfig, parser: argparse.ArgumentParser) -> None:
                 "training_loss_best_round": progress.best_round,
                 "training_loss_stale_rounds": progress.stale_rounds,
             }
+            if lite:
+                metrics.update(
+                    value_target=VALUE_TARGET,
+                    base_learning_rate=learning_rate * BASE_RATE_SCALE,
+                    td_samples=td_samples, pair_samples=pair_samples,
+                )
             if pipeline is not None:
                 metrics["selfplay_during_update_games"] = pipeline.games_received() - games_before_update
             if held_out:

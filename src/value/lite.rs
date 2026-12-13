@@ -100,13 +100,14 @@ pub(super) struct Lite {
 impl Lite {
     pub(super) fn load(w: &mut Weights<'_>) -> io::Result<Self> {
         let ids = dictionary();
-        let rows = w.rows::<16>("lines", ROWS)?;
+        let mut rows = w.rows::<16>("lines", ROWS)?;
         let order = w.tensor("order", &[ROWS])?;
         let weight = w.tensor("weight", &[32])?;
-        if rows.iter().flatten().any(|v| v.abs() > 4.0)
-            || order.iter().any(|v| v.abs() > 32768.0)
-            || weight.iter().any(|v| v.abs() > 3072.0)
-        {
+        // 检查点保存浮点主权重。加载时只量化一次，和训练前向使用同一舍入规则。
+        for x in rows.iter_mut().flatten() {
+            *x = (*x * 1024.0).clamp(-4095.0, 4095.0).round_ties_even() / 1024.0;
+        }
+        if order.iter().any(|v| v.abs() > 32768.0) || weight.iter().any(|v| v.abs() > 3072.0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Value14 码表超出量化范围",
@@ -152,9 +153,10 @@ impl Lite {
 
     pub(super) fn base(&self, board: &Board, codes: &Codes) -> Wdl {
         let mut pooled = [0.0; 32];
+        let white = board.to_move() == Player::White;
         for square in board.legal_moves() {
             let cell = square.row() * SIZE + square.col();
-            let (x, _) = self.point(codes.0[cell], board.to_move() == Player::White);
+            let (x, _) = self.point(codes.0[cell], white);
             for i in 0..32 {
                 pooled[i] += x[i] * x[i];
             }

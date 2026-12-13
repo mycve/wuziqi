@@ -15,7 +15,7 @@ from .forecast import Forecast
 from .mcts import Mcts, SearchRoot
 from .policy import network_weights, policy_from_weights
 from .replay import Sample
-from .rules import DRAW, LOSS, WIN, Rules
+from .rules import DRAW, LOSS, WIN, RootTarget, Rules
 from .run_config import Exploration
 from .value import value_from_weights
 
@@ -35,18 +35,26 @@ class Game:
     opening_plies: int = 0
     source_round: int | None = None
     final_source_round: int | None = None
+    targets: list[RootTarget] = field(default_factory=list)
 
 
 def game_json(game: Game, cpu_seconds: float = 0.0, elapsed: float = 0.0) -> str:
+    rows = [
+        {"stones": s.stones, "to_move": s.to_move, "visits": s.visits, "wdl": s.wdl,
+         "td": s.td, "pair": s.pair}
+        for s in game.samples
+    ]
+    if game.targets:
+        for row, target in zip(rows, game.targets, strict=True):
+            row["root_q"] = target.score
+            if target.candidates is not None:
+                row["pair_q"] = target.candidates[2:]
     return json.dumps({
         "moves": game.moves, "outcome": game.outcome, "opening_plies": game.opening_plies,
         "source_round": game.source_round, "final_source_round": game.final_source_round,
         "selfplay_cpu_seconds": cpu_seconds,
         "selfplay_elapsed_seconds": elapsed,
-        "samples": [
-            {"stones": sample.stones, "to_move": sample.to_move, "visits": sample.visits, "wdl": sample.wdl}
-            for sample in game.samples
-        ],
+        "samples": rows,
     }, separators=(",", ":"))
 
 
@@ -76,27 +84,35 @@ def summarize_games(games: list[Game]) -> dict[str, int | float]:
 class ActiveGame:
     root: SearchRoot
     opening_plies: int = 0
-    records: list[tuple[bytes, int, tuple[int, ...]]] = field(default_factory=list)
+    records: list[tuple[bytes, int, tuple[int, ...], RootTarget]] = field(default_factory=list)
     source_round: int | None = None
 
     def finish(self, final_source_round: int | None = None) -> Game:
         outcome = self.root.position.outcome
         winner = {"black": 1, "white": 2, "draw": None}[outcome]
-        samples = [
-            Sample(
-                tuple(stones), turn, visits,
-                DRAW if winner is None else WIN if winner == turn else LOSS,
-            )
-            for stones, turn, visits in self.records
-        ]
-        return Game(self.root.moves, outcome, samples, self.opening_plies, self.source_round, final_source_round)
+        samples = []
+        td = None
+        for stones, turn, visits, target in reversed(self.records):
+            wdl = DRAW if winner is None else WIN if winner == turn else LOSS
+            if td is None:
+                td = 1 - wdl / 2
+            pair = None
+            if target.candidates is not None:
+                better, worse, high, low = target.candidates
+                pair = (better, worse, high - low)
+            samples.append(Sample(tuple(stones), turn, visits, wdl, td, pair))
+            # 上一手的目标来自当前局面，翻成另一方的得分率。末手只用终局。
+            td = 1 - (0.25 * target.score + 0.75 * td)
+        samples.reverse()
+        return Game(self.root.moves, outcome, samples, self.opening_plies, self.source_round,
+                    final_source_round, [record[3] for record in self.records])
 
 
 def advance_games(mcts: Mcts, active: list[ActiveGame], simulations: int) -> None:
     roots = [game.root for game in active]
-    for game, (move, visits) in zip(active, mcts.search(roots, simulations), strict=True):
+    for game, (move, visits, target) in zip(active, mcts.training_search(roots, simulations), strict=True):
         position = game.root.position
-        game.records.append((position.stones, position.to_move, visits))
+        game.records.append((position.stones, position.to_move, visits, target))
         game.root.moves.append(move)
     positions = mcts.rules.positions([(root.slot, root.moves) for root in roots])
     for game, position in zip(active, positions, strict=True):

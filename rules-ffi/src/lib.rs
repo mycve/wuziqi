@@ -10,9 +10,9 @@ use wuziqi::search::threats::ThreatTable;
 use wuziqi::search::{review_vct, root_tactical_move};
 use wuziqi::value::{VALUE_WINDOW_COUNT, ValueCodes};
 
-use puct::{Evaluation, PlayWeights, SearchParameters, Tree, VisitRow};
+use puct::{Evaluation, PlayWeights, RootTarget, SearchParameters, Tree, VisitRow};
 
-const ABI_VERSION: u32 = 18;
+const ABI_VERSION: u32 = 19;
 const INVALID_PATH: u8 = 255;
 
 #[repr(C)]
@@ -93,6 +93,7 @@ const _: () = assert!(
     size_of::<RulePath>() == 180
         && size_of::<RulePosition>() == 4396
         && size_of::<VisitRow>() == 680
+        && size_of::<RootTarget>() == 32
 );
 
 #[derive(Default)]
@@ -417,6 +418,30 @@ pub unsafe extern "C" fn wuziqi_search_submit(
     true
 }
 
+unsafe fn write_roots<T>(
+    handle: *const Rules,
+    output: *mut MaybeUninit<T>,
+    count: u32,
+    read: fn(&Tree) -> Option<T>,
+) -> bool {
+    if handle.is_null() || output.is_null() {
+        return false;
+    }
+    let rules = unsafe { &*handle };
+    let count = count as usize;
+    if count == 0 || count != rules.trees.len() || !rules.pending.is_empty() {
+        return false;
+    }
+    let output = unsafe { slice::from_raw_parts_mut(output, count) };
+    for (tree, row) in rules.trees.iter().zip(output) {
+        let Some(result) = read(tree) else {
+            return false;
+        };
+        row.write(result);
+    }
+    true
+}
+
 /// Return root visit counts and deterministic choices in root order.
 ///
 /// # Safety
@@ -427,22 +452,20 @@ pub unsafe extern "C" fn wuziqi_search_visits(
     output: *mut MaybeUninit<VisitRow>,
     count: u32,
 ) -> bool {
-    if handle.is_null() || output.is_null() {
-        return false;
-    }
-    let rules = unsafe { &mut *handle };
-    let count = count as usize;
-    if count == 0 || count != rules.trees.len() || !rules.pending.is_empty() {
-        return false;
-    }
-    let output = unsafe { slice::from_raw_parts_mut(output, count) };
-    for (tree, row) in rules.trees.iter().zip(output) {
-        let Some(visits) = tree.visits() else {
-            return false;
-        };
-        row.write(visits);
-    }
-    true
+    unsafe { write_roots(handle, output, count, Tree::visits) }
+}
+
+/// 返回按根顺序排列的搜索得分及可信候选对。
+///
+/// # Safety
+/// The handle must be live and exclusive. Output must hold `count` target rows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wuziqi_search_targets(
+    handle: *const Rules,
+    output: *mut MaybeUninit<RootTarget>,
+    count: u32,
+) -> bool {
+    unsafe { write_roots(handle, output, count, Tree::target) }
 }
 
 /// Return confidence-adjusted root weights without changing the visit counts.
@@ -455,21 +478,7 @@ pub unsafe extern "C" fn wuziqi_search_play_weights(
     output: *mut MaybeUninit<PlayWeights>,
     count: u32,
 ) -> bool {
-    if handle.is_null() || output.is_null() {
-        return false;
-    }
-    let rules = unsafe { &*handle };
-    if count == 0 || count as usize != rules.trees.len() || !rules.pending.is_empty() {
-        return false;
-    }
-    let output = unsafe { slice::from_raw_parts_mut(output, count as usize) };
-    for (tree, row) in rules.trees.iter().zip(output) {
-        let Some(weights) = tree.play_weights() else {
-            return false;
-        };
-        row.write(weights);
-    }
-    true
+    unsafe { write_roots(handle, output, count, Tree::play_weights) }
 }
 
 #[cfg(test)]

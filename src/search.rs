@@ -80,6 +80,7 @@ enum Bound {
 #[derive(Clone, Copy)]
 struct Entry {
     depth: u8,
+    use_base: bool,
     score: i32,
     bound: Bound,
     best_move: Square,
@@ -89,7 +90,7 @@ struct Entry {
 #[derive(Default)]
 struct SearchCache {
     table: HashMap<[U256; 2], Entry>,
-    values: HashMap<[U256; 2], (i32, u32)>,
+    values: HashMap<[U256; 2], (i32, u32, bool)>,
     generation: u32,
 }
 
@@ -274,6 +275,8 @@ struct Search<'a> {
     tactical_cache: HashMap<[U256; 2], Option<i32>>,
     root_preview: Option<[i32; CELL_COUNT]>,
     root_policy: Option<[f32; CELL_COUNT]>,
+    partial_root: Option<Square>,
+    use_base: bool,
     root_worker: usize,
 }
 
@@ -555,9 +558,17 @@ fn search_value(
         result.root_preview_time = preview_start.elapsed();
     }
     for depth in 1..=max_depth.min(empty.count_ones() as u8) {
+        // 同一次迭代（含战术延伸）只用一种估值，不能让零窗靠另一套分数剪枝。
+        search.use_base = depth > 1 && state.has_policy();
         let Ok((score, Some(square))) =
             search.negamax(&mut state, depth, 0, -INFINITY, INFINITY, None)
         else {
+            // 首层尚未搜完时只采用已评估的最佳落点，不发布未完成的分数或深度。
+            if depth == 1
+                && let Some(square) = search.partial_root
+            {
+                result.best_move = square;
+            }
             break;
         };
         result.best_move = square;
@@ -718,6 +729,8 @@ impl Search<'_> {
             tactical_cache: HashMap::new(),
             root_preview: None,
             root_policy: None,
+            partial_root: None,
+            use_base: false,
             root_worker: 0,
         }
     }
@@ -781,15 +794,6 @@ impl Search<'_> {
     }
 
     fn leaf(&mut self, state: &ValuePosition<'_>, ply: i32) -> Result<i32, TimedOut> {
-        self.score_leaf(state, ply, false)
-    }
-
-    fn score_leaf(
-        &mut self,
-        state: &ValuePosition<'_>,
-        ply: i32,
-        scout: bool,
-    ) -> Result<i32, TimedOut> {
         let player = state.board().to_move();
         if self.threats.wins(player) != U256::ZERO {
             return Ok(MATE - ply - 1);
@@ -837,22 +841,24 @@ impl Search<'_> {
         }
         let key = state.board().key();
         let generation = self.cache.generation;
-        if generation != 0
-            && let Some(&(score, stored)) = self.cache.values.get(&key)
+        // 跨手复用时同一局面可能移到首层，不能沿用之前的底座分。
+        if let Some(&(score, stored, was_base)) = self.cache.values.get(&key)
+            && self.use_base == was_base
         {
             self.value_cache_hits += 1;
             self.previous_search_hits += u64::from(stored != generation);
             return Ok(score);
         }
-        // 零窗口试探只用冻结四线读出。重搜走完整 Value14，不缓存近似分。
-        if scout && state.has_policy() {
-            let wdl = state.scout_value();
-            return Ok((VALUE_SCALE * (wdl.win - wdl.loss)).round_ties_even() as i32);
-        }
-        let wdl = state.evaluate();
+        let wdl = if self.use_base {
+            state.base_value()
+        } else {
+            state.evaluate()
+        };
         let score = (VALUE_SCALE * (wdl.win - wdl.loss)).round_ties_even() as i32;
-        if generation != 0 && self.cache.values.len() < VALUE_TABLE_LIMIT {
-            self.cache.values.insert(key, (score, generation));
+        if self.cache.values.len() < VALUE_TABLE_LIMIT {
+            self.cache
+                .values
+                .insert(key, (score, generation, self.use_base));
         }
         Ok(score)
     }
@@ -884,7 +890,6 @@ impl Search<'_> {
         state: &mut ValuePosition<'_>,
         ply: i32,
         beta: i32,
-        scout: bool,
     ) -> Result<i32, TimedOut> {
         let player = state.board().to_move();
         let opponent = player.opponent();
@@ -892,10 +897,10 @@ impl Search<'_> {
             || self.threats.wins(opponent) != U256::ZERO
             || self.threats.fours(player) != U256::ZERO
         {
-            return self.score_leaf(state, ply, scout);
+            return self.leaf(state, ply);
         }
         let Some(defenses) = self.threats.fork_defenses(opponent) else {
-            return self.score_leaf(state, ply, scout);
+            return self.leaf(state, ply);
         };
 
         // A quiet stand-pat evaluation can miss an opponent fork that must
@@ -920,7 +925,7 @@ impl Search<'_> {
             let child_score = if state.board().outcome() == Some(Outcome::Draw) {
                 Ok(0)
             } else {
-                self.score_leaf(state, ply + 1, scout)
+                self.leaf(state, ply + 1)
             };
             state
                 .undo_with_threats(&mut self.threats)
@@ -963,7 +968,7 @@ impl Search<'_> {
         if depth == 0 {
             // A position has the same ply in every iteration, so the table has no deeper result here.
             return self
-                .defensive_leaf(state, ply, beta, beta - alpha == 1)
+                .defensive_leaf(state, ply, beta)
                 .map(|score| (score, None));
         }
         let key = board.key();
@@ -973,7 +978,8 @@ impl Search<'_> {
             entry.score = score_from_table(entry.score, ply);
             entry
         });
-        if let Some(entry) = previous.filter(|entry| entry.depth >= depth) {
+        // 悔棋后旧根可能成为内部节点。异头的最佳着仍可排序，但分数不能截断搜索。
+        if let Some(entry) = previous.filter(|e| e.depth >= depth && e.use_base == self.use_base) {
             let usable = match entry.bound {
                 Bound::Exact => true,
                 Bound::Lower => entry.score >= beta,
@@ -1080,8 +1086,6 @@ impl Search<'_> {
         let must_defend = opposing_wins != U256::ZERO || fork_defenses.is_some();
         let full_depth_moves = if must_defend {
             moves.len()
-        } else if beta - alpha == 1 && depth >= 2 {
-            4
         } else if ply == 0 && depth >= 4 {
             16
         } else if ply != 0 && depth >= 3 {
@@ -1089,12 +1093,11 @@ impl Search<'_> {
         } else {
             moves.len()
         };
+        // 零窗与全窗给相同的候选宽度和延迟降深门槛，强防保留全部解法。
         let quiet_limit = if must_defend {
             moves.len()
         } else if ply == 0 {
             if depth >= 3 { 24 } else { moves.len() }
-        } else if beta - alpha == 1 {
-            6
         } else {
             12
         };
@@ -1131,7 +1134,7 @@ impl Search<'_> {
                 None
             };
             let child = reduced.unwrap_or_else(|| {
-                if index == 0 || beta - alpha == 1 || (depth == 1 && !state.has_policy()) {
+                if index == 0 || beta - alpha == 1 || depth == 1 {
                     self.negamax(state, depth - 1, ply + 1, -beta, -alpha, parent)
                 } else {
                     // A unit window tests whether this move can improve alpha.
@@ -1150,6 +1153,9 @@ impl Search<'_> {
             if score > best_score {
                 best_score = score;
                 best_move = square;
+            }
+            if ply == 0 && depth == 1 {
+                self.partial_root = Some(best_move);
             }
             alpha = alpha.max(score);
             if alpha >= beta {
@@ -1173,6 +1179,7 @@ impl Search<'_> {
                 key,
                 Entry {
                     depth,
+                    use_base: self.use_base,
                     score: score_to_table(best_score, ply),
                     bound,
                     best_move,
@@ -1213,6 +1220,40 @@ mod tests {
 
     fn neutral_model() -> ValueModel {
         ValueModel::neutral()
+    }
+
+    #[test]
+    fn value14_null_window_matches_full_leaf_and_reuses_its_score() {
+        // I7 F7 B6 E8 H6，轮白。先做零窗试探，避免全窗缓存掩盖估值差异。
+        let board = position(&[(6, 8), (5, 1), (5, 7)], &[(6, 5), (7, 4)]);
+        let model = ValueModel::load(crate::value::DEFAULT_VALUE_PATH).unwrap();
+        let mut state = model.position(board.clone());
+        let mut cold = search(&board, Duration::MAX);
+        for use_base in [false, true, false] {
+            cold.use_base = use_base;
+            let wdl = if use_base {
+                state.base_value()
+            } else {
+                state.evaluate()
+            };
+            let expected = (VALUE_SCALE * (wdl.win - wdl.loss)).round_ties_even() as i32;
+            for (alpha, beta) in [(expected - 1, expected), (-INFINITY, INFINITY)] {
+                let result = cold.negamax(&mut state, 0, 0, alpha, beta, None);
+                assert_eq!(result.ok(), Some((expected, None)));
+            }
+        }
+        assert_eq!(cold.value_cache_hits, 3);
+        assert_eq!(cold.previous_search_hits, 0);
+        assert!(
+            cold.negamax(&mut state, 1, 0, -INFINITY, INFINITY, None)
+                .is_ok()
+        );
+        cold.use_base = true;
+        assert!(
+            cold.negamax(&mut state, 1, 1, -INFINITY, INFINITY, None)
+                .is_ok()
+        );
+        assert_eq!(cold.transposition_hits, 0);
     }
 
     #[test]
@@ -1295,7 +1336,7 @@ mod tests {
         let mut state = model.position(board.clone());
         let original_forks = search.threats.fork_defenses(Player::Black);
         assert!(matches!(
-            search.defensive_leaf(&mut state, 0, INFINITY, false),
+            search.defensive_leaf(&mut state, 0, INFINITY),
             Ok(0)
         ));
         assert_eq!(search.nodes - search.vcf_nodes, 2);

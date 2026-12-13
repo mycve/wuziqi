@@ -339,6 +339,17 @@ pub struct VisitRow {
     pub(crate) greedy: u32,
 }
 
+/// 根走方视角，和棋半分。两个候选 Q 相等表示不提供训练对。
+#[repr(C)]
+#[derive(Default)]
+pub struct RootTarget {
+    score: f64,
+    better_q: f64,
+    worse_q: f64,
+    better: u32,
+    worse: u32,
+}
+
 pub(crate) struct Tree {
     pub(crate) slot: usize,
     parameters: SearchParameters,
@@ -614,6 +625,62 @@ impl Tree {
         Some(weights)
     }
 
+    pub(crate) fn target(&self) -> Option<RootTarget> {
+        let root = &self.nodes[0];
+        if let Some(proof) = root.solution {
+            return Some(RootTarget {
+                score: proof.estimate().win,
+                ..RootTarget::default()
+            });
+        }
+        if root.visits == 0 {
+            return None;
+        }
+        // Edge.record 已翻到父方。已证败着的历史访问按零分计入。
+        let q = |edge: &Edge| (0.5 + 0.5 * edge.outcome).clamp(0.0, 1.0);
+        let total: f64 = root
+            .edges
+            .iter()
+            .filter(|edge| !edge.refuted())
+            .map(|edge| f64::from(edge.visits) * q(edge))
+            .sum();
+        let mut target = RootTarget {
+            score: (total / f64::from(root.visits)).clamp(0.0, 1.0),
+            ..RootTarget::default()
+        };
+        // 有多种防法时保留防守与反击的比较，唯一强制着自然凑不成对。
+        // 先按访问量选两着，避免按 Q 极值挑出偶然的高低分。
+        let eligible = root.edges.iter().filter(|edge| {
+            edge.visits >= 8.max(root.visits.div_ceil(32))
+                && edge.proof.is_none()
+                && !edge.child.is_some_and(|i| self.nodes[i].terminal.is_some())
+        });
+        let Some(a) = eligible.clone().max_by_key(|edge| edge.visits) else {
+            return Some(target);
+        };
+        let Some(b) = eligible
+            .filter(|edge| edge.action != a.action)
+            .max_by_key(|edge| edge.visits)
+        else {
+            return Some(target);
+        };
+        let (better, worse) = if q(a) > q(b) { (a, b) } else { (b, a) };
+        // 以两倍标准误作噪声过滤。原统计量是胜减负，尺度为得分率的两倍。
+        let noise = |edge: &Edge| {
+            let n = f64::from(edge.visits);
+            let m2 = self.root_outcome_squares[edge.action as usize] / n;
+            (m2 - edge.outcome.powi(2)).max(0.0) / (n - 1.0)
+        };
+        let gap = q(better) - q(worse);
+        if gap >= 0.10 && gap * gap >= noise(a) + noise(b) {
+            target.better = u32::from(better.action);
+            target.worse = u32::from(worse.action);
+            target.better_q = q(better);
+            target.worse_q = q(worse);
+        }
+        Some(target)
+    }
+
     pub(crate) fn visits(&self) -> Option<VisitRow> {
         let root = &self.nodes[0];
         let edges = &root.edges;
@@ -655,6 +722,45 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_target_uses_parent_scores_and_filters_uncertain_pairs() {
+        let mut tree = Tree::new(
+            0,
+            &[],
+            &[0; CELL_COUNT],
+            &[0.0; WIDTH],
+            None,
+            SearchParameters::default(),
+        );
+        for (action, visits, outcome) in [(3, 16, 0.0), (4, 8, 0.5)] {
+            let mut edge = Edge::new(action, 0.5);
+            edge.visits = visits;
+            edge.outcome = outcome;
+            tree.nodes[0].visits += visits;
+            tree.nodes[0].edges.push(edge);
+            tree.root_outcome_squares[action as usize] = f64::from(visits) * outcome * outcome;
+        }
+        let target = tree.target().unwrap();
+        assert_eq!(target.score, 14.0 / 24.0);
+        assert_eq!((target.better, target.worse), (4, 3));
+        assert_eq!((target.better_q, target.worse_q), (0.75, 0.5));
+
+        tree.root_outcome_squares[4] = 8.0;
+        assert_eq!(tree.target().unwrap().better_q, 0.0);
+        tree.root_outcome_squares[4] = 2.0;
+        tree.nodes[0].all_legal_moves = false;
+        assert_eq!(tree.target().unwrap().better_q, 0.75);
+        tree.nodes[0].edges[1].visits = 7;
+        assert_eq!(tree.target().unwrap().better_q, 0.0);
+        tree.nodes[0].solution = Some(Solution::Loss { plies: 2 });
+        assert_eq!(tree.target().unwrap().score, 0.0);
+        tree.nodes[0].solution = Some(Solution::Win {
+            action: 4,
+            plies: 3,
+        });
+        assert_eq!(tree.target().unwrap().score, 1.0);
+    }
 
     #[test]
     fn continuous_four_refutes_a_move_after_the_vct_quota_is_spent() {

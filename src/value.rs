@@ -324,7 +324,7 @@ impl ValuePosition<'_> {
         Some((wdl, logits))
     }
 
-    pub(crate) fn scout_value(&self) -> Wdl {
+    pub(crate) fn base_value(&self) -> Wdl {
         match &self.evaluator {
             Evaluator::Lite(model, codes) => model.base(&self.board, codes),
             Evaluator::Motif(_) => self.evaluate(),

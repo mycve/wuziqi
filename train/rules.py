@@ -15,7 +15,7 @@ VALUE_WINDOW_COUNT = len(WINDOWS)
 EVALUATION_WIDTH = CELL_COUNT + 3
 WIN, DRAW, LOSS = range(3)
 OUTCOMES = ("live", "black", "white", "draw")
-ABI_VERSION = 18
+ABI_VERSION = 19
 
 
 def _symmetries() -> list[tuple[int, ...]]:
@@ -101,6 +101,20 @@ class Position:
 class VisitRow(c.Structure):
     _fields_ = [("counts", c.c_uint32 * CELL_COUNT), ("greedy", c.c_uint32)]
 
+
+class TargetRow(c.Structure):
+    _fields_ = [
+        ("score", c.c_double), ("better_q", c.c_double), ("worse_q", c.c_double),
+        ("better", c.c_uint32), ("worse", c.c_uint32),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class RootTarget:
+    score: float
+    candidates: tuple[int, int, float, float] | None = None
+
+
 PlayWeightRow = c.c_double * CELL_COUNT
 
 
@@ -125,8 +139,8 @@ class Rules:
         lib = _load_rules_library(library, expected_sha256)
         lib.wuziqi_rules_version.argtypes = ()
         lib.wuziqi_rules_version.restype = c.c_uint32
-        layout = c.sizeof(RulePath), c.sizeof(RulePosition), c.sizeof(VisitRow)
-        if lib.wuziqi_rules_version() != ABI_VERSION or layout != (180, 4396, 680):
+        layout = tuple(map(c.sizeof, (RulePath, RulePosition, VisitRow, TargetRow)))
+        if lib.wuziqi_rules_version() != ABI_VERSION or layout != (180, 4396, 680, 32):
             raise RuntimeError("incompatible Rust rules ABI")
 
         lib.wuziqi_rules_create.argtypes = (c.c_uint32,)
@@ -151,6 +165,8 @@ class Rules:
         lib.wuziqi_search_submit.restype = c.c_bool
         lib.wuziqi_search_visits.argtypes = (c.c_void_p, c.POINTER(VisitRow), c.c_uint32)
         lib.wuziqi_search_visits.restype = c.c_bool
+        lib.wuziqi_search_targets.argtypes = (c.c_void_p, c.POINTER(TargetRow), c.c_uint32)
+        lib.wuziqi_search_targets.restype = c.c_bool
         lib.wuziqi_search_play_weights.argtypes = (c.c_void_p, c.POINTER(PlayWeightRow), c.c_uint32)
         lib.wuziqi_search_play_weights.restype = c.c_bool
         lib.wuziqi_review_vct.argtypes = (
@@ -162,6 +178,7 @@ class Rules:
         self._requests = (RulePath * slots)()
         self._results = (RulePosition * slots)()
         self._visits = (VisitRow * slots)()
+        self._targets = (TargetRow * slots)()
         self._play_weights = (PlayWeightRow * slots)()
         self._tactical_actions = (c.c_uint8 * slots)()
         self._vct_stats = ((c.c_uint32 * 4) * slots)()
@@ -297,3 +314,14 @@ class Rules:
         if not self._lib.wuziqi_search_play_weights(self._open_handle(), self._play_weights, roots):
             raise RuntimeError("Rust PUCT has no completed search for these roots")
         return [tuple(row) for row in self._play_weights[:roots]]
+
+    def search_targets(self, roots: int) -> list[RootTarget]:
+        if not 0 < roots <= self._slots:
+            raise ValueError("invalid number of PUCT roots")
+        if not self._lib.wuziqi_search_targets(self._open_handle(), self._targets, roots):
+            raise RuntimeError("Rust PUCT has no completed targets for these roots")
+        return [
+            RootTarget(row.score, (row.better, row.worse, row.better_q, row.worse_q)
+                       if row.better_q > row.worse_q else None)
+            for row in self._targets[:roots]
+        ]

@@ -15,13 +15,13 @@ import torch
 from .evaluate import SIMULATIONS, fixtures_for, opening_pairs, paired_score_interval, play_matches, summarize
 from .mcts import Mcts, SearchRoot, choose_move, katagomo_root_prior, katagomo_temperature
 from .policy import PolicyNetwork, policy_from_weights, policy_planes
-from .replay import Replay, Sample
+from .replay import Replay, Sample, game_samples
 from .rules import (
-    CELL_COUNT, EVALUATION_WIDTH, SIZE, SYMMETRIES, WIN, Position, Rules, rules_library,
+    CELL_COUNT, EVALUATION_WIDTH, LOSS, SIZE, SYMMETRIES, WIN, Position, RootTarget, Rules, rules_library,
 )
 from .run_config import EarlyStopConfig, Exploration, RunConfig
 from .selfplay import TrainingPlateau, main as train_main, select_openings
-from .selfplay_games import Game, PublishedWeights, collect_games
+from .selfplay_games import ActiveGame, Game, PublishedWeights, collect_games, game_json
 from .selfplay_pipeline import SelfplayPipeline, output_lock
 from .value import (
     ValueNetwork,
@@ -30,6 +30,32 @@ from .value import (
 
 
 class MctsTests(unittest.TestCase):
+    def test_td_uses_next_root_from_opposite_side_and_survives_replay(self) -> None:
+        root = SearchRoot(0, Position(bytes(CELL_COUNT), 2, "black"), Random(1), [0, 1, 2])
+        active = ActiveGame(root)
+        targets = [RootTarget(0.125), RootTarget(0.375, (1, 2, 0.75, 0.5)), RootTarget(0.75)]
+        stones = bytearray(CELL_COUNT)
+        visits = (0, 16, 8) + (0,) * (CELL_COUNT - 3)
+        for ply, target in enumerate(targets):
+            turn = 1 + ply % 2
+            active.records.append((bytes(stones), turn, visits, target))
+            stones[ply] = turn
+        game = active.finish()
+        self.assertEqual([s.wdl for s in game.samples], [WIN, LOSS, WIN])
+        self.assertEqual([s.td for s in game.samples], [0.859375, 0.0625, 1.0])
+        self.assertEqual(game.samples[1].pair, (1, 2, 0.25))
+        record = json.loads(game_json(game))
+        self.assertEqual(record["samples"][1]["pair_q"], [0.75, 0.5])
+        self.assertEqual([s["root_q"] for s in record["samples"]], [0.125, 0.375, 0.75])
+        replay = Replay(3)
+        replay.extend(game_samples(record))
+        rng = Mock(spec=Random)
+        rng.randrange.side_effect = [0, 1, 2]
+        self.assertEqual([replay.sample(rng) for _ in range(3)], game.samples)
+        legacy = {k: record["samples"][1][k] for k in ("stones", "to_move", "visits", "wdl")}
+        sample, = game_samples({"samples": [legacy]})
+        self.assertEqual((sample.td, sample.pair, sample.wdl), (None, None, LOSS))
+
     def test_motif_value_refolds_after_training(self) -> None:
         model = ValueNetwork()
         board = torch.zeros(CELL_COUNT, dtype=torch.uint8)
@@ -275,6 +301,8 @@ class RulesTests(unittest.TestCase):
         sample, = game.samples
         self.assertEqual(sum(stone != 0 for stone in sample.stones), len(opening))
         self.assertEqual(sample.visits, tuple(int(move == 4) for move in range(CELL_COUNT)))
+        self.assertEqual((sample.td, sample.pair), (1.0, None))
+        self.assertEqual(game.targets, [RootTarget(1.0)])
 
     def test_ctypes_batched_results_outlive_the_reusable_buffer(self) -> None:
         library = rules_library(Path(__file__).resolve().parent.parent / "target" / "release")
@@ -318,10 +346,13 @@ class RulesTests(unittest.TestCase):
                 self.assertEqual(leaves[0].stones[-1], 1)
                 with self.assertRaises(RuntimeError):
                     rules.search_select()
+                with self.assertRaises(RuntimeError):
+                    rules.search_targets(2)
                 rules.search_submit(torch.zeros(1, EVALUATION_WIDTH, dtype=torch.float64))
             (winning_move, first), (opening_move, second) = rules.search_visits(2)
             self.assertEqual((winning_move, opening_move), (4, CELL_COUNT - 1))
             self.assertEqual((first[4], second[-1], sum(first), sum(second)), (3, 3, 3, 3))
+            self.assertEqual(rules.search_targets(2), [RootTarget(1.0), RootTarget(0.5)])
 
 class SupervisionTests(unittest.TestCase):
     def test_value_clip_preserves_inference_and_passes_saturated_gradients(self) -> None:
